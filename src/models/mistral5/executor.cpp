@@ -754,7 +754,8 @@ struct Core {
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
         reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
-        reserve(position, kSpanChunks * sizeof(int));
+        reserve(position, std::max(kSpanChunks, std::uint32_t(kernels::projection_tokens)) *
+                              sizeof(int));
         reserve(router, n * experts * sizeof(float));
         reserve(indices, n * routes * sizeof(int));
         reserve(weights, n * routes * sizeof(float));
@@ -4102,7 +4103,6 @@ struct Core {
     void together(Indices slots, Tokens input, Indices widths, bool verifies) {
         std::array<Part, kernels::projection_tokens> parts;
         std::array<int, kernels::projection_tokens> at{};
-        static_assert(kernels::projection_tokens <= int(kSpanChunks));
         for (std::size_t i = 0, row = 0; i < slots.size();) {
             int n = 0, count = 0, limit = 0;
             const std::size_t first = i;

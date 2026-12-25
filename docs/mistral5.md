@@ -753,7 +753,7 @@ largest score is below its bound. The checkpoint specifies up to
 ([Run](#run)); otherwise each sequence reserves its configured capacity at startup.
 
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
-result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
+result. With the experts on the GPU, a call of up to 16 tokens runs the two at the same time, on
 two CUDA streams. The router scores 512 experts with a sigmoid,
 adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
 `--experts-per-token N` (1 to 16, lossy, [experimental routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing)) takes `N` experts a token
@@ -813,10 +813,10 @@ routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Bla
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
-A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
+A call of up to 16 tokens multiplies the matrices that share an input in one kernel. On a card
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
 the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
-eight tokens at a time: the fixed weights are read once for all of them, and each request's
+16 tokens at a time: the fixed weights are read once for all of them, and each request's
 recurrence and attention advance its own state.
 
 ## Checks on a real artifact
