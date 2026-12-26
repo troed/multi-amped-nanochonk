@@ -256,15 +256,17 @@ struct Core {
     std::size_t slot = 0;     // the exchange's, of the call that runs
     bool direct_peer_products = false;  // peers write their pair rows into rank 0's products
     bool call_direct_products = false;  // the call that runs does
-    // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
+    // Per-slot, ordered pair and three-slot graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
-    // of the request limit. The two orders bind different KV and recurrence pointers.
+    // of the request limit. Up to three slots (the production max concurrency) get their
+    // own single and sorted pair graphs; the three-slot decode graph covers (0, 1, 2).
     static constexpr std::uint32_t kGraphTokens = 4;
     struct SlotGraphs {
         std::vector<DecodeGraphExecutable> plain, steered, draft;
-        DecodeGraphExecutable pair_decode, pair_verify; // this slot first, its peer second
+        std::array<DecodeGraphExecutable, 3> pair_decode, pair_verify;
+        DecodeGraphExecutable triple_decode; // slots 0, 1 and 2, one token each
     };
-    std::array<SlotGraphs, 2> graphs;
+    std::array<SlotGraphs, 3> graphs;
     // The LoRA adapters (Options::lora, kernels::Directions): their directions, factors and
     // owners, each sequence's scales, the sequence numbers and the sequence of each row of a call
     // of several sequences.
@@ -3840,19 +3842,23 @@ struct Core {
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
             // Only the first group starts at both logit row zero and trail row zero.
-            // A mixed width, another slot or a call with adapter scales runs as usual.
-            DecodeGraphExecutable* pair = nullptr;
-            if (count == 2 && !row && slots[0] < graphs.size() && slots[1] == (slots[0] ^ 1U) &&
+            // A mixed width, an unsorted slot set or a call with adapter scales runs as usual.
+            DecodeGraphExecutable* graph = nullptr;
+            if (count == 2 && !row && slots[0] < slots[1] && slots[1] < graphs.size() &&
                 !parts[0].sequence->steered && !parts[1].sequence->steered) {
                 auto& g = graphs[slots[0]];
                 if (!verifies) {
-                    pair = &g.pair_decode;
+                    graph = &g.pair_decode[slots[1]];
                 } else if (widths[0] == 2 && widths[1] == 2) {
-                    pair = &g.pair_verify;
+                    graph = &g.pair_verify[slots[1]];
                 }
+            } else if (count == 3 && !row && !verifies && slots[0] == 0 && slots[1] == 1 &&
+                       slots[2] == 2 && !parts[0].sequence->steered &&
+                       !parts[1].sequence->steered && !parts[2].sequence->steered) {
+                graph = &graphs[0].triple_decode;
             }
-            if (pair && pair->ready()) {
-                pair->launch(stream);
+            if (graph && graph->ready()) {
+                graph->launch(stream);
             } else {
                 run(Parts(parts).first(count), n, limit, n, int(row));
             }
@@ -4142,20 +4148,31 @@ void Executor::warm_up() {
                 for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
                     g.draft.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
                 }
-                if (slots < 2) { continue; }
-                auto& peer = p.sequences[i ^ 1U];
-                for (const int width : {1, 2}) {
-                    const bool verify = width == 2;
-                    if (verify && options().trail_rows < 2) { continue; }
-                    // One rejected draft per sequence needs two distinct rollback rows.
-                    const std::array<typename Run::Part, 2> parts{{
-                        {&seq, 0, width, verify ? p.trail_at(0) : kernels::Trail{}},
-                        {&peer, width, width, verify ? p.trail_at(1) : kernels::Trail{}},
-                    }};
-                    (verify ? g.pair_verify : g.pair_decode) = record([&] {
-                        p.run(parts, 2 * width, limit, 2 * width, 0);
-                    });
+                for (std::size_t j = i + 1; j < slots; ++j) {
+                    auto& peer = p.sequences[j];
+                    for (const int width : {1, 2}) {
+                        const bool verify = width == 2;
+                        if (verify && options().trail_rows < 2) { continue; }
+                        // One rejected draft per sequence needs two distinct rollback rows.
+                        const std::array<typename Run::Part, 2> parts{{
+                            {&seq, 0, width, verify ? p.trail_at(0) : kernels::Trail{}},
+                            {&peer, width, width, verify ? p.trail_at(1) : kernels::Trail{}},
+                        }};
+                        (verify ? g.pair_verify[j] : g.pair_decode[j]) = record([&] {
+                            p.run(parts, 2 * width, limit, 2 * width, 0);
+                        });
+                    }
                 }
+            }
+            if (slots >= 3) {
+                const std::array<typename Run::Part, 3> parts{{
+                    {&p.sequences[0], 0, 1, kernels::Trail{}},
+                    {&p.sequences[1], 1, 1, kernels::Trail{}},
+                    {&p.sequences[2], 2, 1, kernels::Trail{}},
+                }};
+                p.graphs[0].triple_decode = record([&] {
+                    p.run(parts, 3, limit, 3, 0);
+                });
             }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
         }
