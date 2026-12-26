@@ -486,8 +486,11 @@ int main() {
         // ------------------------------------------------------------------ forward_pieces
         {
             const auto prompt = tokens(105, 60);
-            const std::array<std::size_t, 3> cuts{20, 70, 15};
-            std::array<std::size_t, 3> offsets{0, 20, 90};
+            // The pieces share bands of at most kDenseTokens rows, so their ends land in
+            // different dense-parallel calls and one sequence's piece can share a band with its
+            // next piece.
+            const std::array<std::size_t, 3> cuts{20, 35, 50};
+            std::array<std::size_t, 3> offsets{0, 20, 55};
             const auto make_pieces = [&] {
                 std::vector<mistral5::Piece> pieces;
                 for (std::size_t part = 0; part < cuts.size(); ++part) {

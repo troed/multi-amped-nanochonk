@@ -2319,7 +2319,10 @@ void TensorParallelExchange::publish_on(TensorParallelRoute route, std::size_t r
         }
         copy_rows(destinations.data(), sources.data(), sizes.data(), copies, stream, engine_bytes_);
     }
-    check(cudaEventRecord(self.published[slot][piece.index], stream), "publish fence");
+    // Words and scatter flags wait on their own epoch words or flags, never on this event.
+    if (!one_kernel(route.form)) {
+        check(cudaEventRecord(self.published[slot][piece.index], stream), "publish fence");
+    }
 }
 
 void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t rank,

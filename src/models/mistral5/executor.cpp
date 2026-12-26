@@ -221,8 +221,11 @@ struct Core {
         // experts keep distinct streams joined before the dense work continues.
         bool expert_pending = false;
         ExpertDelivery::Call expert_call;
-        const int* expert_ids = nullptr;
-        const B* expert_x     = nullptr;
+        const int* expert_ids        = nullptr;
+        const B* expert_x            = nullptr;
+        const int* expert_global_ids = nullptr; // in `input`, valid through `expert_out`'s call
+        B* expert_out                = nullptr; // rank 0's products, when peers write directly
+        std::size_t expert_slot      = 0;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
         // Dense tensor parallelism on this rank: its own projection resources and decoded words,
         // plus its staging region of the output head on rank 0.
@@ -251,15 +254,19 @@ struct Core {
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     std::size_t slot = 0;     // the exchange's, of the call that runs
-    // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
+    bool direct_peer_products = false;  // peers write their pair rows into rank 0's products
+    bool call_direct_products = false;  // the call that runs does
+    // Per-slot, ordered pair and three-slot graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
-    // of the request limit. The two orders bind different KV and recurrence pointers.
+    // of the request limit. Up to three slots (the production max concurrency) get their
+    // own single and sorted pair graphs; the three-slot decode graph covers (0, 1, 2).
     static constexpr std::uint32_t kGraphTokens = 4;
     struct SlotGraphs {
         std::vector<DecodeGraphExecutable> plain, steered, draft;
-        DecodeGraphExecutable pair_decode, pair_verify; // this slot first, its peer second
+        std::array<DecodeGraphExecutable, 3> pair_decode, pair_verify;
+        DecodeGraphExecutable triple_decode; // slots 0, 1 and 2, one token each
     };
-    std::array<SlotGraphs, 2> graphs;
+    std::array<SlotGraphs, 3> graphs;
     // The LoRA adapters (Options::lora, kernels::Directions): their directions, factors and
     // owners, each sequence's scales, the sequence numbers and the sequence of each row of a call
     // of several sequences.
@@ -292,6 +299,7 @@ struct Core {
     // dense stream and joins it back; state copies record a join event per peer.
     Mark dense_fork;
     std::vector<std::unique_ptr<Mark>> peer_dense_join, peer_expert_join, state_join;
+    std::vector<std::array<std::unique_ptr<Mark>, 2>> peer_product_join;
     std::unique_ptr<TensorParallelExchange> dense_exchange;
     std::vector<std::unique_ptr<StageLink>> down_links, up_links; // by destination peer rank
     std::vector<std::size_t> down_slots, up_slots;
@@ -561,6 +569,7 @@ struct Core {
             peers.resize(device.size());
             peer_dense_join.resize(device.size());
             peer_expert_join.resize(device.size());
+            peer_product_join.resize(device.size());
             state_join.resize(device.size());
             peer_blas.resize(device.size());
             dense_ranks.resize(device.size());
@@ -577,9 +586,11 @@ struct Core {
                 } else {
                     peer.stream = peer.dense;
                 }
-                peer_dense_join[r]  = std::make_unique<Mark>();
-                peer_expert_join[r] = std::make_unique<Mark>();
-                state_join[r]       = std::make_unique<Mark>();
+                peer_dense_join[r]          = std::make_unique<Mark>();
+                peer_expert_join[r]         = std::make_unique<Mark>();
+                peer_product_join[r][0]     = std::make_unique<Mark>();
+                peer_product_join[r][1]     = std::make_unique<Mark>();
+                state_join[r]               = std::make_unique<Mark>();
             }
         }
         if (options.trail_rows) {
@@ -945,9 +956,10 @@ struct Core {
             for (std::size_t r = 1; r < device.size(); ++r) {
                 down_links[r] = std::make_unique<StageLink>(device, 0, r, link_options);
                 up_links[r]   = std::make_unique<StageLink>(device, r, 0, link_options);
-                if (down_links[r]->transport() == LinkTransport::Local) {
-                    note_workspace(0, link_options.slot_bytes * link_options.slots);
-                    note_workspace(r, link_options.slot_bytes * link_options.slots);
+                const auto transport = down_links[r]->transport();
+                if (transport == LinkTransport::Local || transport == LinkTransport::PeerWrite) {
+                    note_workspace(0, down_links[r]->device_bytes());
+                    note_workspace(r, down_links[r]->device_bytes());
                 }
             }
             dense_exchange = std::make_unique<TensorParallelExchange>(
@@ -958,6 +970,17 @@ struct Core {
             CUDA_CHECK(cudaMemsetAsync(full_recurrence.p, 0, full_recurrence.bytes, stream));
         }
         if (options.expert_parallel) { plan_ranges(); }
+        direct_peer_products = !ranges.empty() && device.size() > 1 && device.peer_access();
+        if (direct_peer_products && peer_product_join.empty()) {
+            // Without dense tensor parallelism expert parallelism still writes peer products
+            // directly when the devices see each other's memory.
+            peer_product_join.resize(device.size());
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                RankBinding bind(device, r);
+                peer_product_join[r][0] = std::make_unique<Mark>();
+                peer_product_join[r][1] = std::make_unique<Mark>();
+            }
+        }
         span_tokens = plan_span();
         borrows     = growing && (span_tokens > n || kept_tokens < n);
         if (m.coded) {
@@ -1183,6 +1206,10 @@ struct Core {
             peer.products32      = {};
             if (r < peer_dense_join.size()) { peer_dense_join[r].reset(); }
             if (r < peer_expert_join.size()) { peer_expert_join[r].reset(); }
+            if (r < peer_product_join.size()) {
+                peer_product_join[r][0].reset();
+                peer_product_join[r][1].reset();
+            }
             if (r < state_join.size()) { state_join[r].reset(); }
             if (r < dense_ranks.size()) { dense_ranks[r] = RankStorage{}; }
             if (r < verification_trails.size()) { verification_trails[r] = DeviceBuffer{}; }
@@ -1441,6 +1468,13 @@ struct Core {
                                                      : 0.0;
             }
             const double all = double(expert_slot()) * experts * double(model.banks.size());
+            // The marginal benefit of cache room grows with the room a rank already has: its hit
+            // rate is higher, so an extra slot saves more copies. Lift each room by 3/8 of its
+            // deviation from the mean (the sum is unchanged, so the bus shares stay the same).
+            // On three RTX A2000s this turned 164/223/125 experts into 154/235/123, which measured
+            // best across short, long and cached decode; 143/246/123 and 128/260/124 were worse.
+            const double mean = std::accumulate(room.begin(), room.end(), 0.0) / double(room.size());
+            for (double& held : room) { held += (held - mean) * 3.0 / 8.0; }
             weights = rank_delivery_shares(device, room, all);
         }
         if (weights.size() != device.size()) {
@@ -1493,8 +1527,8 @@ struct Core {
 
     static constexpr std::size_t span_row = 3 * hidden * sizeof(float); // a token's residual
 
-    // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit beside two
-    // whole-layer banks: beside an automatic expert cache in an eighth of its memory, which the
+    // The most chunks (up to kSpanChunks, within the context) whose residual rows fit beside two
+    // whole-layer banks: beside an automatic expert cache in a sixth of its memory, which the
     // span's other chunks must save in copies, beside a fixed one in half the memory left.
     std::uint32_t plan_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
@@ -1510,13 +1544,13 @@ struct Core {
         if (free <= fixed) { return chunk; }
         const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
         if (cache >= all) { return chunk; }
-        for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
+        for (std::uint32_t chunks = kSpanChunks; chunks >= 2; --chunks) {
             const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
             if (tokens <= chunk) { continue; }
             const std::uint64_t extra  = std::uint64_t(tokens - chunk) * span_row;
             const std::uint64_t others = (tokens + chunk - 1) / chunk - 1;
             if (options.expert_cache_bytes ? 2 * extra <= room
-                                           : 8 * extra <= room && others * (all - cache) > extra) {
+                                           : 6 * extra <= room && others * (all - cache) > extra) {
                 return tokens;
             }
         }
@@ -2331,7 +2365,8 @@ struct Core {
     bool narrow(int n) const { return n * routes < kernels::grouped_pairs; }
 
     void route_with(const Layer& l, const B* in, B* down, int n, cudaStream_t on,
-                    const LinearResources& lr, bool defer_peers = false) {
+                    const LinearResources& lr, bool defer_peers = false,
+                    B* peer_products = nullptr) {
         auto* ids  = static_cast<int*>(indices.p);
         auto* gate = static_cast<float*>(router.p);
         linears_with(lr,
@@ -2349,7 +2384,7 @@ struct Core {
         }
         const int* held = ids;
         if (!ranges.empty()) {
-            send_experts(l, down, ids, n, on, defer_peers);
+            send_experts(l, down, ids, n, on, defer_peers, peer_products);
             held = static_cast<int*>(local.p);
             ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
                                          static_cast<int*>(local.p), on);
@@ -2401,9 +2436,25 @@ struct Core {
 
     // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
     // and routes go to every other device, which computes the rows of its experts' pairs on its
-    // own stream and replies with them.
+    // own stream. With `peer_products`, a rank writes its pair rows straight into rank 0's
+    // products: each rank's expert rows are disjoint, so the combine reads the same values as
+    // after copying a full part and gathering by id, while only the rows a rank owns cross the
+    // link. A narrow call's expert kernels write the scattered rows directly; a wide call gathers
+    // them coalesced on the peer stream first. One event per exchange slot orders rank 0's reader
+    // after the writer, legal eagerly and inside one capture. Without a products pointer the old
+    // part reply and collect remain.
+    void mark_peer_products(std::size_t r, std::size_t at, cudaStream_t on) {
+        CUDA_CHECK(cudaEventRecord(peer_product_join.at(r).at(at)->event, on));
+    }
+
+    void await_peer_products(std::size_t at, cudaStream_t on) {
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            CUDA_CHECK(cudaStreamWaitEvent(on, peer_product_join.at(r).at(at)->event, 0));
+        }
+    }
+
     void send_experts(const Layer& l, const B* down, const int* ids, int n, cudaStream_t on,
-                      bool defer = false) {
+                      bool defer = false, B* peer_products = nullptr) {
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
         CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, on));
@@ -2411,14 +2462,30 @@ struct Core {
                                    on));
         const std::size_t bytes = input_bytes(n);
         slot                    = exchange->send(pack.p, bytes, on);
+        call_direct_products    = direct_peer_products && peer_products != nullptr;
         for (std::size_t r = 1; r < peers.size(); ++r) {
             RankBinding bind(device, r);
             Peer& peer  = peers[r];
             auto* input = static_cast<std::byte*>(exchange->receive(r, bytes, slot, peer.stream));
             auto* mine  = peer.ids();
             const auto [first, last] = ranges[r];
-            ops::gguf::moe_local_experts(reinterpret_cast<const int*>(input + rows), int(pairs),
-                                         int(first), int(last), mine, peer.stream);
+            const int* global_ids = reinterpret_cast<const int*>(input + rows);
+            B* const direct  = call_direct_products ? peer_products : nullptr;
+            const bool remote = direct && narrow(n);
+            B* const written = remote ? direct : static_cast<B*>(exchange->part(r));
+            const auto finish_reply = [&](cudaStream_t on) {
+                if (!direct) {
+                    exchange->reply(r, pairs * latent * sizeof(B), slot, on);
+                    return;
+                }
+                if (!remote) {
+                    kernels::gather_rows<G>(static_cast<const B*>(written), direct, global_ids,
+                                            int(first), int(last), n, routes, on);
+                }
+                mark_peer_products(r, slot, on);
+            };
+            ops::gguf::moe_local_experts(global_ids, int(pairs), int(first), int(last), mine,
+                                         peer.stream);
             if (!peer.delivery) {
                 // Its piece of the banks on its own device.
                 Layer piece = l;
@@ -2426,10 +2493,9 @@ struct Core {
                 piece.w2    = model.pieces[r][std::size_t(l.bank)].w2;
                 kernels::expert_products<G>(piece, nullptr, int(last - first), mine,
                                          reinterpret_cast<const B*>(input),
-                                         peer.products(),
-                                         static_cast<B*>(exchange->part(r)), peer.grouping(), n,
+                                         peer.products(), written, peer.grouping(), n,
                                          routes, peer.stream, fast_experts);
-                exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+                finish_reply(peer.stream);
                 continue;
             }
             // A narrow call's input reaches the CPU's share of its misses, whose rows join the
@@ -2447,19 +2513,21 @@ struct Core {
                 peer.expert_call    = c;
                 peer.expert_ids     = mine;
                 peer.expert_x       = reinterpret_cast<const B*>(input);
+                peer.expert_global_ids = global_ids;
+                peer.expert_out     = direct;
+                peer.expert_slot    = slot;
                 held_products_start(l, *peer.delivery, c, int(last - first), peer.expert_x,
-                                    peer.products(), static_cast<B*>(exchange->part(r)), n,
-                                    peer.stream);
+                                    peer.products(), written, n, peer.stream);
                 continue;
             }
             held_products(l, *peer.delivery, c, int(last - first), mine,
-                          reinterpret_cast<const B*>(input), peer.products(),
-                          static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
+                          reinterpret_cast<const B*>(input), peer.products(), written,
+                          peer.grouping(), n, peer.stream);
             if (c.cpu) {
-                kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
-                                      c.missing_ids, c.cpu, n, routes, peer.stream);
+                kernels::take_rows<G>(c.products, written, mine, c.cached_ids, c.missing_ids, c.cpu,
+                                      n, routes, peer.stream);
             }
-            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            finish_reply(peer.stream);
         }
     }
 
@@ -2470,25 +2538,36 @@ struct Core {
         if (!peer.expert_pending) { return; }
         const auto [first, last] = ranges[r];
         const std::size_t pairs  = std::size_t(n) * routes;
+        const bool direct        = peer.expert_out != nullptr;
+        const bool remote        = direct && narrow(n);
+        B* const written = remote ? peer.expert_out : static_cast<B*>(exchange->part(r));
         peer.delivery->await(on);
         if (narrow(n)) {
             kernels::narrow_experts<G>(l, peer.delivery->tables(l.bank), int(last - first),
                                        peer.expert_call.missing_ids, peer.expert_x,
-                                       peer.products(), static_cast<B*>(exchange->part(r)), n,
-                                       routes, on);
+                                       peer.products(), written, n, routes, on);
         } else {
             kernels::expert_products<G>(l, peer.delivery->tables(l.bank), int(last - first),
-                                        peer.expert_ids, peer.expert_x, peer.products(),
-                                        static_cast<B*>(exchange->part(r)), peer.grouping(), n,
-                                        routes, on, fast_experts);
+                                        peer.expert_ids, peer.expert_x, peer.products(), written,
+                                        peer.grouping(), n, routes, on, fast_experts);
         }
         if (peer.expert_call.cpu) {
-            kernels::take_rows<G>(peer.expert_call.products, static_cast<B*>(exchange->part(r)),
+            kernels::take_rows<G>(peer.expert_call.products, written, peer.expert_ids,
                                   peer.expert_call.cached_ids, peer.expert_call.missing_ids,
                                   peer.expert_call.cpu, n, routes, on);
         }
-        exchange->reply(r, pairs * latent * sizeof(B), slot, on);
-        peer.expert_pending = false;
+        if (!direct) {
+            exchange->reply(r, pairs * latent * sizeof(B), slot, on);
+        } else {
+            if (!remote) {
+                kernels::gather_rows<G>(written, peer.expert_out, peer.expert_global_ids,
+                                        int(first), int(last), n, routes, on);
+            }
+            mark_peer_products(r, peer.expert_slot, on);
+        }
+        peer.expert_global_ids = nullptr;
+        peer.expert_out        = nullptr;
+        peer.expert_pending    = false;
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
@@ -2508,10 +2587,11 @@ struct Core {
     void routed_latent_on(const Layer& l, const B* down, B* sum, B* tmp, int n,
                           cudaStream_t on, bool cached_done = false,
                           bool await_delivery = true,
-                          const std::vector<void*>* prestarted = nullptr) {
+                          const std::vector<void*>* prestarted = nullptr,
+                          B* products_out = nullptr) {
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
-        B* products       = tmp + n * routes * width;
+        B* products       = products_out ? products_out : tmp + n * routes * width;
         if (!delivery && ranges.empty()) {
             kernels::moe<G>(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, routes,
                             on, fast_experts);
@@ -2533,24 +2613,29 @@ struct Core {
                                      routing.p, n, on, await_delivery);
             }
             if (call.cpu && delivery) {
-                kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
-                                      call.cpu, n, routes, on);
+                const int* owned = ranges.empty() ? ids : static_cast<const int*>(local.p);
+                kernels::take_rows<G>(call.products, products, owned, call.cached_ids,
+                                      call.missing_ids, call.cpu, n, routes, on);
             }
             if (!ranges.empty()) {
-                std::vector<void*> collected;
-                const std::vector<void*>* parts = nullptr;
-                if (prestarted != nullptr) {
-                    exchange->wait_collect(on);
-                    parts = prestarted;
+                if (call_direct_products) {
+                    await_peer_products(slot, on);
                 } else {
-                    collected = exchange->collect(
-                        std::size_t(n) * routes * latent * sizeof(B), slot, on);
-                    parts = &collected;
-                }
-                for (std::size_t r = 1; r < peers.size(); ++r) {
-                    kernels::gather_rows<G>(static_cast<const B*>((*parts)[r - 1]), products, ids,
-                                            int(ranges[r].first), int(ranges[r].second), n, routes,
-                                            on);
+                    std::vector<void*> collected;
+                    const std::vector<void*>* parts = nullptr;
+                    if (prestarted != nullptr) {
+                        exchange->wait_collect(on);
+                        parts = prestarted;
+                    } else {
+                        collected = exchange->collect(
+                            std::size_t(n) * routes * latent * sizeof(B), slot, on);
+                        parts = &collected;
+                    }
+                    for (std::size_t r = 1; r < peers.size(); ++r) {
+                        kernels::gather_rows<G>(static_cast<const B*>((*parts)[r - 1]), products,
+                                                ids, int(ranges[r].first), int(ranges[r].second), n,
+                                                routes, on);
+                    }
                 }
             }
             kernels::combine<G>(l, products, share, sum, n, routes, on);
@@ -2560,8 +2645,9 @@ struct Core {
     // The routed experts include the expand projection on rank 0's own stream. `prestarted` passes
     // routed_latent_on's asynchronous start_collect result (waited on `stream` before gathering).
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n,
-                        const std::vector<void*>* prestarted = nullptr) {
-        routed_latent_on(l, down, sum, tmp, n, stream, false, true, prestarted);
+                        const std::vector<void*>* prestarted = nullptr,
+                        B* products_out = nullptr) {
+        routed_latent_on(l, down, sum, tmp, n, stream, false, true, prestarted, products_out);
         linear(l.expand, sum, routed, hidden, latent, n);
     }
 
@@ -2874,8 +2960,10 @@ struct Core {
 
     // A dense call over all ranks: every rank computes its shares of the target layers and
     // exchanges dense projection sums in FP32 and BF16-rounds once. The head is gathered in
-    // token-major rows for narrow calls.
-    void dense_run(Parts parts, int n, int limit, int rows, int first) {
+    // token-major rows for narrow calls. `selected`, when set, names the call rows whose logits
+    // columns `first` .. write (in its order); every other row leaves none.
+    void dense_run(Parts parts, int n, int limit, int rows, int first,
+                   std::span<const int> selected = {}) {
         dense_prologue();
         const std::size_t ranks = device.size();
         auto* residual0 = static_cast<float*>(dense_ranks[0].residual.p);
@@ -2974,7 +3062,8 @@ struct Core {
                     // dense work on the same stream, whose duration overlaps the service's copies;
                     // cached pairs, await(), missing pairs and combine follow after both dense sums.
                     RankBinding bind(device, 0);
-                    route_with(lw, routed_of(0), expert_down, n, stream, dense_resources(0), true);
+                    route_with(lw, routed_of(0), expert_down, n, stream, dense_resources(0), true,
+                               expert_tmp + std::size_t(n) * routes * width);
                 } else {
                     // Device experts: rank 0's whole expert branch runs on side.stream beside dense
                     // work (no host-service device wait).
@@ -2982,7 +3071,7 @@ struct Core {
                     CUDA_CHECK(cudaEventRecord(forked.event, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
                     route_with(lw, routed_of(0), expert_down, n, side.stream, expert_resources(),
-                               true);
+                               true, expert_tmp + std::size_t(n) * routes * width);
                     routed_latent_on(lw, expert_down,
                                      static_cast<B*>(dense_ranks[0].latent.p), expert_tmp, n,
                                      side.stream);
@@ -3087,7 +3176,7 @@ struct Core {
                 }
             }
         }
-        const int outputs = model.mtp ? n : rows;
+        const int outputs = model.mtp ? n : (selected.empty() ? rows : n);
         if (outputs) {
             if (outputs < n) {
                 for (std::size_t r = 0; r < ranks; ++r) {
@@ -3141,12 +3230,29 @@ struct Core {
         if (rows > 0) {
             const int kept = rows;
             auto* logits_out = static_cast<B*>(logits.p) + std::int64_t(first) * vocab;
+            // `selected` rows are compacted into each rank's free update buffer for the head.
+            if (!selected.empty()) {
+                for (std::size_t r = 0; r < ranks; ++r) {
+                    RankBinding bind(device, r);
+                    const auto* src = x_of(r);
+                    auto* dst = static_cast<B*>(dense_ranks[r].update.p);
+                    for (int j = 0; j < kept; ++j) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            dst + std::int64_t(j) * hidden,
+                            src + std::int64_t(selected[std::size_t(j)]) * hidden,
+                            hidden * sizeof(B), cudaMemcpyDeviceToDevice, rank_stream(r)));
+                    }
+                }
+            }
+            const auto head_source = [&](std::size_t r) -> const B* {
+                if (!selected.empty()) { return static_cast<const B*>(dense_ranks[r].update.p); }
+                return x_of(r) + std::int64_t(outputs - kept) * hidden;
+            };
             if (kept <= kHeadGatherRows) {
                 for (std::size_t r = 0; r < ranks; ++r) {
                     RankBinding bind(device, r);
                     const int lrows = int(local_head_rows(r));
-                    dense_linear_on(r, model.head_share(r),
-                                    x_of(r) + std::int64_t(outputs - kept) * hidden,
+                    dense_linear_on(r, model.head_share(r), head_source(r),
                                     dense_ranks[r].head_part.p, lrows, hidden, kept);
                 }
                 for (std::size_t r = 1; r < ranks; ++r) {
@@ -3171,9 +3277,7 @@ struct Core {
                 }
             } else {
                 RankBinding bind(device, 0);
-                dense_linear_on(0, model.head,
-                                x_of(0) + std::int64_t(outputs - kept) * hidden, logits_out,
-                                vocab, hidden, kept);
+                dense_linear_on(0, model.head, head_source(0), logits_out, vocab, hidden, kept);
             }
         }
         dense_epilogue();
@@ -3248,6 +3352,14 @@ struct Core {
         auto* ids       = static_cast<int*>(tokens.p);
         auto* at        = static_cast<int*>(position.p);
         auto* x         = prompt_scratch ? prompt_scratch : static_cast<B*>(scratch.p);
+        const std::size_t region_bytes =
+            prompt_scratch ? scratch_bytes(chunk) : scratch.bytes;
+        B* const scratch_end = x + region_bytes / sizeof(B) / 16 * 16;
+        // Peer direct products sit at the scratch region's end, clear of the mixer's and the
+        // shared MLP's workspace, whose attention partial results can reach past the routed
+        // products' old offset. The smallest chunks lack the room: they keep the old offset and
+        // the exchange's reply path.
+        const bool end_products = chunk >= 32;
         B* y            = x + chunk * hidden;
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
@@ -3300,11 +3412,13 @@ struct Core {
             // wait_collect on `stream` before gathering. Forked experts keep synchronous collect.
             bool async_receive = false;
             std::vector<void*> prestarted;
+            B* const products =
+                end_products ? scratch_end - std::size_t(n) * routes * latent : nullptr;
             if (l.bank >= 0) {
                 // The experts' and the next block's readers see the same residual; neither the
                 // routing nor the forked experts touch x. Overlap the expert transfer with the
                 // mixer and the shared MLP.
-                if (!forked && !ranges.empty() && exchange) {
+                if (!forked && !ranges.empty() && exchange && !direct_peer_products) {
                     async_receive = exchange->begin_receive(stream);
                 }
                 connect(residual, {{l.shortcut, l.pre_norm, routed}, l.kind != '-' ? mixer_input : ffn_input},
@@ -3312,7 +3426,7 @@ struct Core {
                 if (forked) {
                     fork_experts(l, routed, n);
                 } else {
-                    route_with(l, routed, down, n, stream, dense_resources(0), true);
+                    route_with(l, routed, down, n, stream, dense_resources(0), true, products);
                 }
             } else {
                 connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
@@ -3339,7 +3453,7 @@ struct Core {
                                 std::size_t(n) * routes * latent * sizeof(B), slot);
                         }
                         routed_experts(l, down, x, routed, tmp, n,
-                                       async_receive ? &prestarted : nullptr);
+                                       async_receive ? &prestarted : nullptr, products);
                     }
                 }
                 pending = {&l.ffn, y, l.bank >= 0 ? routed : nullptr, edited(l, 1)};
@@ -3531,6 +3645,170 @@ struct Core {
         seq.position += std::uint32_t(input.size());
     }
 
+    // Several plain prompts' next pieces run together in bands of at most kDenseTokens rows: their
+    // projections, routers and experts share each band's dense-parallel pass, whose workspace keeps
+    // its fixed kDenseTokens row size. False when any piece needs its own path (a wider piece,
+    // images, steering, MTP or index selection) or its rows exceed one prompt chunk; the caller
+    // then runs them one by one.
+    bool prompt_pieces(std::span<const Piece> pieces) {
+        const int band_max = std::min(kDenseTokens, int(options.prefill_chunk));
+        if (!replicated() || model.mtp || pieces.empty() ||
+            pieces.size() > std::size_t(kSpanChunks) || band_max <= 0) {
+            return false;
+        }
+        // Pieces of one sequence form one token stream in input order; bands split every active
+        // sequence's stream in equal shares, so sequences with equal streams meet the same call
+        // widths and their rows stay bit-identical.
+        struct Ending {
+            int end;
+            std::size_t piece;
+            bool logits;
+        };
+        std::vector<std::uint32_t> seq_ids;
+        std::vector<std::uint32_t> seq_start(sequences.size(), 0);
+        std::vector<int> seq_total(sequences.size(), 0);
+        std::vector<std::vector<std::int32_t>> seq_tokens(sequences.size());
+        std::vector<std::vector<Ending>> seq_endings(sequences.size());
+        std::array<int, kSpanChunks> piece_position{};
+        int total = 0;
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            const Piece& piece = pieces[i];
+            if (piece.tokens.empty() || piece.sequence >= sequences.size() ||
+                int(piece.tokens.size()) > band_max) {
+                return false;
+            }
+            auto& seq = sequences[piece.sequence];
+            if (seq.steered || seq.next_image < seq.items.size()) { return false; }
+            if (std::any_of(piece.tokens.begin(), piece.tokens.end(),
+                            [&](int id) { return id < 0 || id >= vocab; })) {
+                return false;
+            }
+            const int s      = int(piece.sequence);
+            const int before = seq_total[s];
+            const int n      = int(piece.tokens.size());
+            if (before == 0) {
+                seq_ids.push_back(piece.sequence);
+                seq_start[s] = seq.position;
+            }
+            const int end = before + n;
+            if (std::uint64_t(seq_start[s]) + std::uint64_t(end) > options.max_context ||
+                std::uint64_t(seq_start[s]) + std::uint64_t(end) > std::uint64_t(index_top)) {
+                return false;
+            }
+            total += n;
+            if (total > std::min(int(options.prefill_chunk), int(span_tokens))) { return false; }
+            piece_position[i] = int(seq_start[s]) + before;
+            seq_total[s]      = end;
+            seq_tokens[s].insert(seq_tokens[s].end(), piece.tokens.begin(), piece.tokens.end());
+            seq_endings[s].push_back({end, i, piece.logits});
+        }
+        if (total == 0) { return false; }
+        std::vector<std::vector<int>> takes; // by band, then seq_ids index
+        std::vector<std::vector<std::pair<std::size_t, int>>> ends; // piece and its band row
+        std::vector<int> remaining(seq_ids.size(), 0), consumed(seq_ids.size(), 0);
+        for (std::size_t k = 0; k < seq_ids.size(); ++k) { remaining[k] = seq_total[seq_ids[k]]; }
+        int last_logit = -1;
+        while (true) {
+            int left_total = 0;
+            for (const int r : remaining) { left_total += r; }
+            if (!left_total) { break; }
+            int avail = band_max;
+            std::vector<int> take(seq_ids.size(), 0);
+            while (true) {
+                int active = 0;
+                for (std::size_t k = 0; k < remaining.size(); ++k) {
+                    if (remaining[k] - take[k] > 0) { ++active; }
+                }
+                if (!active || avail < active) { break; }
+                const int share  = avail / active;
+                bool capped      = false;
+                for (std::size_t k = 0; k < remaining.size(); ++k) {
+                    const int left = remaining[k] - take[k];
+                    if (left <= 0) { continue; }
+                    const int give = std::min(left, share);
+                    take[k] += give;
+                    avail -= give;
+                    if (give < share) { capped = true; }
+                }
+                if (!capped) { break; }
+            }
+            int n = 0;
+            for (const int t : take) { n += t; }
+            if (n == 0) { return false; }
+            std::vector<std::pair<std::size_t, int>> selected;
+            int row = 0;
+            for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+                const int s = int(seq_ids[k]), t = take[k];
+                for (const Ending& e : seq_endings[s]) {
+                    if (e.logits && e.end > consumed[k] && e.end <= consumed[k] + t) {
+                        selected.push_back({e.piece, row + e.end - 1 - consumed[k]});
+                    }
+                }
+                row += t;
+                consumed[k] += t;
+                remaining[k] -= t;
+            }
+            std::sort(selected.begin(), selected.end());
+            for (const auto& [piece, at_row] : selected) {
+                (void)at_row;
+                if (int(piece) <= last_logit) { return false; }
+                last_logit = int(piece);
+            }
+            takes.push_back(take);
+            ends.push_back(std::move(selected));
+        }
+        for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+            const std::uint32_t s = seq_ids[k];
+            back(sequences[s], seq_start[s] + std::uint32_t(seq_total[s]));
+        }
+        std::fill(consumed.begin(), consumed.end(), 0);
+        int columns = 0;
+        for (std::size_t b = 0; b < takes.size(); ++b) {
+            std::array<Part, kSpanChunks> parts{};
+            std::array<int, kSpanChunks> at{};
+            std::vector<int> ids;
+            int count = 0, n = 0, limit = 0;
+            for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+                const int t = takes[b][k];
+                if (!t) { continue; }
+                const std::uint32_t s = seq_ids[k];
+                parts[count] = {&sequences[s], n, t, {}};
+                at[count]    = int(seq_start[s] + std::uint32_t(consumed[k]));
+                limit        = std::max(limit, at[count] + t);
+                const auto& stream_tokens = seq_tokens[s];
+                ids.insert(ids.end(), stream_tokens.begin() + consumed[k],
+                           stream_tokens.begin() + consumed[k] + t);
+                n += t;
+                consumed[k] += t;
+                ++count;
+            }
+            if (ids.size() != std::size_t(n)) { return false; }
+            std::vector<int> selected;
+            selected.reserve(ends[b].size());
+            for (const auto& [piece, at_row] : ends[b]) {
+                (void)piece;
+                selected.push_back(at_row);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, ids.data(), std::size_t(n) * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), std::size_t(kSpanChunks) * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+            dense_run(std::span<const Part>(parts).first(count), n, limit, int(selected.size()),
+                      columns, selected);
+            columns += int(selected.size());
+        }
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            const Piece& piece = pieces[i];
+            sealed_by(sequences[piece.sequence], std::uint32_t(piece_position[i]),
+                      std::uint32_t(piece.tokens.size()));
+        }
+        for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+            const std::uint32_t s = seq_ids[k];
+            sequences[s].position = seq_start[s] + std::uint32_t(seq_total[s]);
+        }
+        return true;
+    }
+
     // A few tokens of each of several sequences, all with their logits, in calls of up to
     // projection_tokens: the calls read the fixed weights once for their sequences.
     void together(Indices slots, Tokens input, Indices widths, bool verifies) {
@@ -3572,19 +3850,23 @@ struct Core {
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
             // Only the first group starts at both logit row zero and trail row zero.
-            // A mixed width, another slot or a call with adapter scales runs as usual.
-            DecodeGraphExecutable* pair = nullptr;
-            if (count == 2 && !row && slots[0] < graphs.size() && slots[1] == (slots[0] ^ 1U) &&
+            // A mixed width, an unsorted slot set or a call with adapter scales runs as usual.
+            DecodeGraphExecutable* graph = nullptr;
+            if (count == 2 && !row && slots[0] < slots[1] && slots[1] < graphs.size() &&
                 !parts[0].sequence->steered && !parts[1].sequence->steered) {
                 auto& g = graphs[slots[0]];
                 if (!verifies) {
-                    pair = &g.pair_decode;
+                    graph = &g.pair_decode[slots[1]];
                 } else if (widths[0] == 2 && widths[1] == 2) {
-                    pair = &g.pair_verify;
+                    graph = &g.pair_verify[slots[1]];
                 }
+            } else if (count == 3 && !row && !verifies && slots[0] == 0 && slots[1] == 1 &&
+                       slots[2] == 2 && !parts[0].sequence->steered &&
+                       !parts[1].sequence->steered && !parts[2].sequence->steered) {
+                graph = &graphs[0].triple_decode;
             }
-            if (pair && pair->ready()) {
-                pair->launch(stream);
+            if (graph && graph->ready()) {
+                graph->launch(stream);
             } else {
                 run(Parts(parts).first(count), n, limit, n, int(row));
             }
@@ -3753,7 +4035,15 @@ std::string Executor::tensor_parallel_routes() const {
         if (!p.dense_exchange) { return std::string{}; }
         std::string out = p.dense_exchange->describe();
         const auto link_name = [](LinkTransport transport) {
-            return transport == LinkTransport::Local ? "local" : "staged-host";
+            switch (transport) {
+            case LinkTransport::Local:
+                return "local";
+            case LinkTransport::PeerWrite:
+                return "peer-write";
+            case LinkTransport::StagedHost:
+                break;
+            }
+            return "staged-host";
         };
         for (std::size_t r = 1; r < p.device.size(); ++r) {
             if (!out.empty()) { out += "; "; }
@@ -3874,20 +4164,31 @@ void Executor::warm_up() {
                 for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
                     g.draft.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
                 }
-                if (slots < 2) { continue; }
-                auto& peer = p.sequences[i ^ 1U];
-                for (const int width : {1, 2}) {
-                    const bool verify = width == 2;
-                    if (verify && options().trail_rows < 2) { continue; }
-                    // One rejected draft per sequence needs two distinct rollback rows.
-                    const std::array<typename Run::Part, 2> parts{{
-                        {&seq, 0, width, verify ? p.trail_at(0) : kernels::Trail{}},
-                        {&peer, width, width, verify ? p.trail_at(1) : kernels::Trail{}},
-                    }};
-                    (verify ? g.pair_verify : g.pair_decode) = record([&] {
-                        p.run(parts, 2 * width, limit, 2 * width, 0);
-                    });
+                for (std::size_t j = i + 1; j < slots; ++j) {
+                    auto& peer = p.sequences[j];
+                    for (const int width : {1, 2}) {
+                        const bool verify = width == 2;
+                        if (verify && options().trail_rows < 2) { continue; }
+                        // One rejected draft per sequence needs two distinct rollback rows.
+                        const std::array<typename Run::Part, 2> parts{{
+                            {&seq, 0, width, verify ? p.trail_at(0) : kernels::Trail{}},
+                            {&peer, width, width, verify ? p.trail_at(1) : kernels::Trail{}},
+                        }};
+                        (verify ? g.pair_verify[j] : g.pair_decode[j]) = record([&] {
+                            p.run(parts, 2 * width, limit, 2 * width, 0);
+                        });
+                    }
                 }
+            }
+            if (slots >= 3) {
+                const std::array<typename Run::Part, 3> parts{{
+                    {&p.sequences[0], 0, 1, kernels::Trail{}},
+                    {&p.sequences[1], 1, 1, kernels::Trail{}},
+                    {&p.sequences[2], 2, 1, kernels::Trail{}},
+                }};
+                p.graphs[0].triple_decode = record([&] {
+                    p.run(parts, 3, limit, 3, 0);
+                });
             }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
         }
@@ -4065,9 +4366,11 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
     (*impl_)([&](auto& p) {
         std::uint32_t row = 0;
         p.prompting       = true;
-        for (const auto& piece : pieces) {
-            p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
-            row += piece.logits;
+        if (!p.prompt_pieces(pieces)) {
+            for (const auto& piece : pieces) {
+                p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
+                row += piece.logits;
+            }
         }
         p.prompting = false;
     });
