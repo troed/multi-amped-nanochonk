@@ -83,6 +83,9 @@ inline std::vector<float> row_of(const std::vector<float>& logits, std::uint32_t
 inline double largest_difference(const std::vector<float>& a, const std::vector<float>& b) {
     double worst = 0;
     for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<double>::infinity();
+        }
         worst = std::max(worst, double(std::fabs(a[i] - b[i])));
     }
     return worst;

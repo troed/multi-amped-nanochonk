@@ -144,11 +144,11 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
                  int routes, cudaStream_t stream);
 // ids[i] = map[ids[i]] for the `count` IDs: a hot placement's numbering of a call's routes.
 void map_ids(int* ids, const int* map, int count, cudaStream_t stream);
-// The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says
-// that there are any (ExpertDelivery::Call).
+// The CPU's product rows of the pairs that neither `cached` nor `missing` names and `ids` owns
+// (id >= 0), where *cpu says that there are any (ExpertDelivery::Call).
 template <class G>
-void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
-               int n, int routes, cudaStream_t stream);
+void take_rows(const void* rows, B* products, const int* ids, const int* cached, const int* missing,
+               const int* cpu, int n, int routes, cudaStream_t stream);
 // The weighted and normalized latent sum of each token's products.
 template <class G>
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,

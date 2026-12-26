@@ -968,6 +968,16 @@ struct Core {
         }
         if (options.expert_parallel) { plan_ranges(); }
         direct_peer_products = !ranges.empty() && device.size() > 1 && device.peer_access();
+        if (direct_peer_products && peer_product_join.empty()) {
+            // Without dense tensor parallelism expert parallelism still writes peer products
+            // directly when the devices see each other's memory.
+            peer_product_join.resize(device.size());
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                RankBinding bind(device, r);
+                peer_product_join[r][0] = std::make_unique<Mark>();
+                peer_product_join[r][1] = std::make_unique<Mark>();
+            }
+        }
         span_tokens = plan_span();
         borrows     = growing && (span_tokens > n || kept_tokens < n);
         if (m.coded) {
@@ -2504,8 +2514,8 @@ struct Core {
                           reinterpret_cast<const B*>(input), peer.products(), written,
                           peer.grouping(), n, peer.stream);
             if (c.cpu) {
-                kernels::take_rows<G>(c.products, written, c.cached_ids, c.missing_ids, c.cpu, n,
-                                      routes, peer.stream);
+                kernels::take_rows<G>(c.products, written, mine, c.cached_ids, c.missing_ids, c.cpu,
+                                      n, routes, peer.stream);
             }
             finish_reply(peer.stream);
         }
@@ -2532,9 +2542,9 @@ struct Core {
                                         peer.grouping(), n, routes, on, fast_experts);
         }
         if (peer.expert_call.cpu) {
-            kernels::take_rows<G>(peer.expert_call.products, written, peer.expert_call.cached_ids,
-                                  peer.expert_call.missing_ids, peer.expert_call.cpu, n, routes,
-                                  on);
+            kernels::take_rows<G>(peer.expert_call.products, written, peer.expert_ids,
+                                  peer.expert_call.cached_ids, peer.expert_call.missing_ids,
+                                  peer.expert_call.cpu, n, routes, on);
         }
         if (!direct) {
             exchange->reply(r, pairs * latent * sizeof(B), slot, on);
@@ -2567,10 +2577,11 @@ struct Core {
     void routed_latent_on(const Layer& l, const B* down, B* sum, B* tmp, int n,
                           cudaStream_t on, bool cached_done = false,
                           bool await_delivery = true,
-                          const std::vector<void*>* prestarted = nullptr) {
+                          const std::vector<void*>* prestarted = nullptr,
+                          B* products_out = nullptr) {
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
-        B* products       = tmp + n * routes * width;
+        B* products       = products_out ? products_out : tmp + n * routes * width;
         if (!delivery && ranges.empty()) {
             kernels::moe<G>(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, routes,
                             on, fast_experts);
@@ -2592,8 +2603,9 @@ struct Core {
                                      routing.p, n, on, await_delivery);
             }
             if (call.cpu && delivery) {
-                kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
-                                      call.cpu, n, routes, on);
+                const int* owned = ranges.empty() ? ids : static_cast<const int*>(local.p);
+                kernels::take_rows<G>(call.products, products, owned, call.cached_ids,
+                                      call.missing_ids, call.cpu, n, routes, on);
             }
             if (!ranges.empty()) {
                 if (call_direct_products) {
@@ -2623,8 +2635,9 @@ struct Core {
     // The routed experts include the expand projection on rank 0's own stream. `prestarted` passes
     // routed_latent_on's asynchronous start_collect result (waited on `stream` before gathering).
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n,
-                        const std::vector<void*>* prestarted = nullptr) {
-        routed_latent_on(l, down, sum, tmp, n, stream, false, true, prestarted);
+                        const std::vector<void*>* prestarted = nullptr,
+                        B* products_out = nullptr) {
+        routed_latent_on(l, down, sum, tmp, n, stream, false, true, prestarted, products_out);
         linear(l.expand, sum, routed, hidden, latent, n);
     }
 
@@ -2937,8 +2950,10 @@ struct Core {
 
     // A dense call over all ranks: every rank computes its shares of the target layers and
     // exchanges dense projection sums in FP32 and BF16-rounds once. The head is gathered in
-    // token-major rows for narrow calls.
-    void dense_run(Parts parts, int n, int limit, int rows, int first) {
+    // token-major rows for narrow calls. `selected`, when set, names the call rows whose logits
+    // columns `first` .. write (in its order); every other row leaves none.
+    void dense_run(Parts parts, int n, int limit, int rows, int first,
+                   std::span<const int> selected = {}) {
         dense_prologue();
         const std::size_t ranks = device.size();
         auto* residual0 = static_cast<float*>(dense_ranks[0].residual.p);
@@ -3151,7 +3166,7 @@ struct Core {
                 }
             }
         }
-        const int outputs = model.mtp ? n : rows;
+        const int outputs = model.mtp ? n : (selected.empty() ? rows : n);
         if (outputs) {
             if (outputs < n) {
                 for (std::size_t r = 0; r < ranks; ++r) {
@@ -3205,12 +3220,29 @@ struct Core {
         if (rows > 0) {
             const int kept = rows;
             auto* logits_out = static_cast<B*>(logits.p) + std::int64_t(first) * vocab;
+            // `selected` rows are compacted into each rank's free update buffer for the head.
+            if (!selected.empty()) {
+                for (std::size_t r = 0; r < ranks; ++r) {
+                    RankBinding bind(device, r);
+                    const auto* src = x_of(r);
+                    auto* dst = static_cast<B*>(dense_ranks[r].update.p);
+                    for (int j = 0; j < kept; ++j) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            dst + std::int64_t(j) * hidden,
+                            src + std::int64_t(selected[std::size_t(j)]) * hidden,
+                            hidden * sizeof(B), cudaMemcpyDeviceToDevice, rank_stream(r)));
+                    }
+                }
+            }
+            const auto head_source = [&](std::size_t r) -> const B* {
+                if (!selected.empty()) { return static_cast<const B*>(dense_ranks[r].update.p); }
+                return x_of(r) + std::int64_t(outputs - kept) * hidden;
+            };
             if (kept <= kHeadGatherRows) {
                 for (std::size_t r = 0; r < ranks; ++r) {
                     RankBinding bind(device, r);
                     const int lrows = int(local_head_rows(r));
-                    dense_linear_on(r, model.head_share(r),
-                                    x_of(r) + std::int64_t(outputs - kept) * hidden,
+                    dense_linear_on(r, model.head_share(r), head_source(r),
                                     dense_ranks[r].head_part.p, lrows, hidden, kept);
                 }
                 for (std::size_t r = 1; r < ranks; ++r) {
@@ -3235,9 +3267,7 @@ struct Core {
                 }
             } else {
                 RankBinding bind(device, 0);
-                dense_linear_on(0, model.head,
-                                x_of(0) + std::int64_t(outputs - kept) * hidden, logits_out,
-                                vocab, hidden, kept);
+                dense_linear_on(0, model.head, head_source(0), logits_out, vocab, hidden, kept);
             }
         }
         dense_epilogue();
@@ -3312,6 +3342,14 @@ struct Core {
         auto* ids       = static_cast<int*>(tokens.p);
         auto* at        = static_cast<int*>(position.p);
         auto* x         = prompt_scratch ? prompt_scratch : static_cast<B*>(scratch.p);
+        const std::size_t region_bytes =
+            prompt_scratch ? scratch_bytes(chunk) : scratch.bytes;
+        B* const scratch_end = x + region_bytes / sizeof(B) / 16 * 16;
+        // Peer direct products sit at the scratch region's end, clear of the mixer's and the
+        // shared MLP's workspace, whose attention partial results can reach past the routed
+        // products' old offset. The smallest chunks lack the room: they keep the old offset and
+        // the exchange's reply path.
+        const bool end_products = chunk >= 32;
         B* y            = x + chunk * hidden;
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
@@ -3364,6 +3402,8 @@ struct Core {
             // wait_collect on `stream` before gathering. Forked experts keep synchronous collect.
             bool async_receive = false;
             std::vector<void*> prestarted;
+            B* const products =
+                end_products ? scratch_end - std::size_t(n) * routes * latent : nullptr;
             if (l.bank >= 0) {
                 // The experts' and the next block's readers see the same residual; neither the
                 // routing nor the forked experts touch x. Overlap the expert transfer with the
@@ -3376,8 +3416,7 @@ struct Core {
                 if (forked) {
                     fork_experts(l, routed, n);
                 } else {
-                    route_with(l, routed, down, n, stream, dense_resources(0), true,
-                               tmp + std::size_t(n) * routes * width);
+                    route_with(l, routed, down, n, stream, dense_resources(0), true, products);
                 }
             } else {
                 connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
@@ -3404,7 +3443,7 @@ struct Core {
                                 std::size_t(n) * routes * latent * sizeof(B), slot);
                         }
                         routed_experts(l, down, x, routed, tmp, n,
-                                       async_receive ? &prestarted : nullptr);
+                                       async_receive ? &prestarted : nullptr, products);
                     }
                 }
                 pending = {&l.ffn, y, l.bank >= 0 ? routed : nullptr, edited(l, 1)};
@@ -3594,6 +3633,170 @@ struct Core {
         give_back(borrowed);
         sealed_by(seq, seq.position, std::uint32_t(n));
         seq.position += std::uint32_t(input.size());
+    }
+
+    // Several plain prompts' next pieces run together in bands of at most kDenseTokens rows: their
+    // projections, routers and experts share each band's dense-parallel pass, whose workspace keeps
+    // its fixed kDenseTokens row size. False when any piece needs its own path (a wider piece,
+    // images, steering, MTP or index selection) or its rows exceed one prompt chunk; the caller
+    // then runs them one by one.
+    bool prompt_pieces(std::span<const Piece> pieces) {
+        const int band_max = std::min(kDenseTokens, int(options.prefill_chunk));
+        if (!replicated() || model.mtp || pieces.empty() ||
+            pieces.size() > std::size_t(kSpanChunks) || band_max <= 0) {
+            return false;
+        }
+        // Pieces of one sequence form one token stream in input order; bands split every active
+        // sequence's stream in equal shares, so sequences with equal streams meet the same call
+        // widths and their rows stay bit-identical.
+        struct Ending {
+            int end;
+            std::size_t piece;
+            bool logits;
+        };
+        std::vector<std::uint32_t> seq_ids;
+        std::vector<std::uint32_t> seq_start(sequences.size(), 0);
+        std::vector<int> seq_total(sequences.size(), 0);
+        std::vector<std::vector<std::int32_t>> seq_tokens(sequences.size());
+        std::vector<std::vector<Ending>> seq_endings(sequences.size());
+        std::array<int, kSpanChunks> piece_position{};
+        int total = 0;
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            const Piece& piece = pieces[i];
+            if (piece.tokens.empty() || piece.sequence >= sequences.size() ||
+                int(piece.tokens.size()) > band_max) {
+                return false;
+            }
+            auto& seq = sequences[piece.sequence];
+            if (seq.steered || seq.next_image < seq.items.size()) { return false; }
+            if (std::any_of(piece.tokens.begin(), piece.tokens.end(),
+                            [&](int id) { return id < 0 || id >= vocab; })) {
+                return false;
+            }
+            const int s      = int(piece.sequence);
+            const int before = seq_total[s];
+            const int n      = int(piece.tokens.size());
+            if (before == 0) {
+                seq_ids.push_back(piece.sequence);
+                seq_start[s] = seq.position;
+            }
+            const int end = before + n;
+            if (std::uint64_t(seq_start[s]) + std::uint64_t(end) > options.max_context ||
+                std::uint64_t(seq_start[s]) + std::uint64_t(end) > std::uint64_t(index_top)) {
+                return false;
+            }
+            total += n;
+            if (total > std::min(int(options.prefill_chunk), int(span_tokens))) { return false; }
+            piece_position[i] = int(seq_start[s]) + before;
+            seq_total[s]      = end;
+            seq_tokens[s].insert(seq_tokens[s].end(), piece.tokens.begin(), piece.tokens.end());
+            seq_endings[s].push_back({end, i, piece.logits});
+        }
+        if (total == 0) { return false; }
+        std::vector<std::vector<int>> takes; // by band, then seq_ids index
+        std::vector<std::vector<std::pair<std::size_t, int>>> ends; // piece and its band row
+        std::vector<int> remaining(seq_ids.size(), 0), consumed(seq_ids.size(), 0);
+        for (std::size_t k = 0; k < seq_ids.size(); ++k) { remaining[k] = seq_total[seq_ids[k]]; }
+        int last_logit = -1;
+        while (true) {
+            int left_total = 0;
+            for (const int r : remaining) { left_total += r; }
+            if (!left_total) { break; }
+            int avail = band_max;
+            std::vector<int> take(seq_ids.size(), 0);
+            while (true) {
+                int active = 0;
+                for (std::size_t k = 0; k < remaining.size(); ++k) {
+                    if (remaining[k] - take[k] > 0) { ++active; }
+                }
+                if (!active || avail < active) { break; }
+                const int share  = avail / active;
+                bool capped      = false;
+                for (std::size_t k = 0; k < remaining.size(); ++k) {
+                    const int left = remaining[k] - take[k];
+                    if (left <= 0) { continue; }
+                    const int give = std::min(left, share);
+                    take[k] += give;
+                    avail -= give;
+                    if (give < share) { capped = true; }
+                }
+                if (!capped) { break; }
+            }
+            int n = 0;
+            for (const int t : take) { n += t; }
+            if (n == 0) { return false; }
+            std::vector<std::pair<std::size_t, int>> selected;
+            int row = 0;
+            for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+                const int s = int(seq_ids[k]), t = take[k];
+                for (const Ending& e : seq_endings[s]) {
+                    if (e.logits && e.end > consumed[k] && e.end <= consumed[k] + t) {
+                        selected.push_back({e.piece, row + e.end - 1 - consumed[k]});
+                    }
+                }
+                row += t;
+                consumed[k] += t;
+                remaining[k] -= t;
+            }
+            std::sort(selected.begin(), selected.end());
+            for (const auto& [piece, at_row] : selected) {
+                (void)at_row;
+                if (int(piece) <= last_logit) { return false; }
+                last_logit = int(piece);
+            }
+            takes.push_back(take);
+            ends.push_back(std::move(selected));
+        }
+        for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+            const std::uint32_t s = seq_ids[k];
+            back(sequences[s], seq_start[s] + std::uint32_t(seq_total[s]));
+        }
+        std::fill(consumed.begin(), consumed.end(), 0);
+        int columns = 0;
+        for (std::size_t b = 0; b < takes.size(); ++b) {
+            std::array<Part, kSpanChunks> parts{};
+            std::array<int, kSpanChunks> at{};
+            std::vector<int> ids;
+            int count = 0, n = 0, limit = 0;
+            for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+                const int t = takes[b][k];
+                if (!t) { continue; }
+                const std::uint32_t s = seq_ids[k];
+                parts[count] = {&sequences[s], n, t, {}};
+                at[count]    = int(seq_start[s] + std::uint32_t(consumed[k]));
+                limit        = std::max(limit, at[count] + t);
+                const auto& stream_tokens = seq_tokens[s];
+                ids.insert(ids.end(), stream_tokens.begin() + consumed[k],
+                           stream_tokens.begin() + consumed[k] + t);
+                n += t;
+                consumed[k] += t;
+                ++count;
+            }
+            if (ids.size() != std::size_t(n)) { return false; }
+            std::vector<int> selected;
+            selected.reserve(ends[b].size());
+            for (const auto& [piece, at_row] : ends[b]) {
+                (void)piece;
+                selected.push_back(at_row);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, ids.data(), std::size_t(n) * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), std::size_t(kSpanChunks) * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+            dense_run(std::span<const Part>(parts).first(count), n, limit, int(selected.size()),
+                      columns, selected);
+            columns += int(selected.size());
+        }
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            const Piece& piece = pieces[i];
+            sealed_by(sequences[piece.sequence], std::uint32_t(piece_position[i]),
+                      std::uint32_t(piece.tokens.size()));
+        }
+        for (std::size_t k = 0; k < seq_ids.size(); ++k) {
+            const std::uint32_t s = seq_ids[k];
+            sequences[s].position = seq_start[s] + std::uint32_t(seq_total[s]);
+        }
+        return true;
     }
 
     // A few tokens of each of several sequences, all with their logits, in calls of up to
@@ -4130,9 +4333,11 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
     (*impl_)([&](auto& p) {
         std::uint32_t row = 0;
         p.prompting       = true;
-        for (const auto& piece : pieces) {
-            p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
-            row += piece.logits;
+        if (!p.prompt_pieces(pieces)) {
+            for (const auto& piece : pieces) {
+                p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
+                row += piece.logits;
+            }
         }
         p.prompting = false;
     });
