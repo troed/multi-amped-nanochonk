@@ -2861,7 +2861,11 @@ struct Core {
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
     }
 
-    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
+    // `steps` drafts of a sequence and their probabilities. With a floor the chain ends once the
+    // sequence holds a draft at or below it (`joint`: whose probability times those of the drafts
+    // before it is); the drafts after are 0 with probability 0.
+    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence,
+                 float floor, bool joint) {
         auto& seq = sequences.at(slot);
         back(seq, seq.position + std::uint32_t(steps));
         std::array<int, kSpanChunks> at{};
@@ -2870,14 +2874,21 @@ struct Core {
         CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        std::fill_n(result, steps, 0);
+        std::fill_n(confidence, steps, 0.0F);
+        auto* token     = static_cast<int*>(drafted->data());
+        auto* log       = static_cast<float*>(drafted->data()) + options.mtp_tokens;
+        float chance    = 1.0F;
+        bool open       = true;
+        int read        = 0;
         for (int j = 0; j < steps; ++j) {
             if (model.file_embedding) {
-                std::int32_t token = 0;
+                std::int32_t token_id = 0;
                 if (j == 0) {
                     if (anchor < 0 || anchor >= vocab) {
                         throw std::invalid_argument("Invalid Mistral 5 token");
                     }
-                    token = anchor;
+                    token_id = anchor;
                 } else {
                     if (!draft_token || !draft_token_ready) {
                         throw std::logic_error(
@@ -2888,30 +2899,36 @@ struct Core {
                                                cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaEventRecord(draft_token_ready->event, stream));
                     CUDA_CHECK(cudaEventSynchronize(draft_token_ready->event));
-                    token = *host;
-                    if (token < 0 || token >= vocab) {
+                    token_id = *host;
+                    if (token_id < 0 || token_id >= vocab) {
                         throw std::invalid_argument("Invalid Mistral 5 token");
                     }
                 }
-                stage_embed_rows(Tokens(&token, 1), 1);
+                stage_embed_rows(Tokens(&token_id, 1), 1);
             }
             if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
                 graphs[slot].draft[j].launch(stream);
             } else {
                 draft_step(seq, j, at[j] + 1);
             }
+            if (floor <= 0 && j + 1 < steps) { continue; }
+            // A copy to pageable memory waits for the stream inside the driver, with the driver's
+            // lock: the expert service, whose copies the graphs wait for, could then create no
+            // event.
+            for (; read <= j; ++read) {
+                CUDA_CHECK(cudaMemcpyAsync(token + read, ids + 1 + read, sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(log + read, static_cast<float*>(draft_probs.p) + read,
+                                           sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                const float p        = std::exp(log[read]);
+                result[read]         = token[read];
+                confidence[read]     = p;
+                chance               = joint ? chance * p : p;
+                open                 = open && chance > floor;
+            }
+            if (floor > 0 && !open) { break; }
         }
-        // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
-        // the expert service, whose copies the graphs wait for, could then create no event.
-        auto* token = static_cast<int*>(drafted->data());
-        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
-        CUDA_CHECK(
-            cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        std::copy_n(token, steps, result);
-        std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
     }
 
     // The LoRA scales of a call whose rows come in chunks of up to `chunk` (Parts), each site's
@@ -4680,11 +4697,11 @@ Tensor Executor::logits(std::uint32_t rows) const {
 }
 
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
-                     std::span<float> confidence) {
+                     std::span<float> confidence, float floor, bool joint) {
     (*impl_)([&](auto& p) {
         for (std::size_t i = 0; i < slots.size(); ++i) {
             p.propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
-                      confidence.data() + i * steps);
+                      confidence.data() + i * steps, floor, joint);
         }
     });
 }
