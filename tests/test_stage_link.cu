@@ -466,6 +466,113 @@ int run() {
             failures += check_expert_exchange(cards, false);
             failures += check_expert_exchange_async(cards, false);
         }
+        // StageLink over real cards: PeerWrite when both directions have peer access, else staged.
+        {
+            const int cards_ids[3] = {0, 1, 2};
+            ninfer::DeviceContext cards(std::span<const int>(cards_ids, 3));
+            const bool peer = cards.peer_access(0, 1) && cards.peer_access(1, 0);
+            ninfer::StageLink link(cards, 0, 1, {.slot_bytes = kSlotBytes, .slots = 2});
+            failures += expect(link.transport() == (peer ? ninfer::LinkTransport::PeerWrite
+                                                         : ninfer::LinkTransport::StagedHost),
+                               "a cross-card link uses peer writes when both directions have peer access");
+            const cudaStream_t from = cards.rank(0).stream;
+            const cudaStream_t to   = cards.rank(1).stream;
+            for (const std::size_t bytes : kSizes) {
+                const auto sent = pattern(bytes, 1234 + std::uint32_t(bytes & 0xFF));
+                ninfer::DeviceBinding bind0(cards.rank(0).device);
+                DeviceBytes source(bytes);
+                ninfer::DeviceBinding bind1(cards.rank(1).device);
+                DeviceBytes destination(bytes);
+                for (std::uint32_t round = 0; round < 8; ++round) {
+                    {
+                        ninfer::DeviceBinding bind(cards.rank(0).device);
+                        source.upload(sent);
+                    }
+                    destination.clear();
+                    link.send(source.get(), bytes, round % link.slots(), from);
+                    link.recv(destination.get(), bytes, round % link.slots(), to);
+                    cards.synchronize();
+                    failures += expect_payload(destination.download(), sent,
+                                               "a cross-card transfer delivers its bytes");
+                }
+            }
+            // One capture spanning both cards, replayed with two transfers through one slot.
+            {
+                const std::size_t bytes = 1U << 20;
+                const auto first        = pattern(bytes, 2001);
+                const auto second       = pattern(bytes, 2002);
+                ninfer::DeviceBinding bind0(cards.rank(0).device);
+                DeviceBytes source(bytes);
+                ninfer::DeviceBinding bind1(cards.rank(1).device);
+                DeviceBytes destination(bytes);
+                cudaEvent_t fork = nullptr;
+                cudaEvent_t join = nullptr;
+                {
+                    ninfer::DeviceBinding bind(cards.rank(0).device);
+                    CUDA_CHECK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+                }
+                {
+                    ninfer::DeviceBinding bind(cards.rank(1).device);
+                    CUDA_CHECK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
+                }
+                cudaGraph_t graph = nullptr;
+                {
+                    ninfer::DeviceBinding bind(cards.rank(0).device);
+                    CUDA_CHECK(cudaStreamBeginCapture(from, cudaStreamCaptureModeThreadLocal));
+                    CUDA_CHECK(cudaEventRecord(fork, from));
+                }
+                {
+                    ninfer::DeviceBinding bind(cards.rank(1).device);
+                    CUDA_CHECK(cudaStreamWaitEvent(to, fork, 0));
+                }
+                link.send(source.get(), bytes, 0, from);
+                link.recv(destination.get(), bytes, 0, to);
+                link.send(source.get(), bytes, 0, from);
+                link.recv(destination.get(), bytes, 0, to);
+                {
+                    ninfer::DeviceBinding bind(cards.rank(1).device);
+                    CUDA_CHECK(cudaEventRecord(join, to));
+                }
+                {
+                    ninfer::DeviceBinding bind(cards.rank(0).device);
+                    CUDA_CHECK(cudaStreamWaitEvent(from, join, 0));
+                    CUDA_CHECK(cudaStreamEndCapture(from, &graph));
+                }
+                cudaGraphExec_t exec = nullptr;
+                {
+                    ninfer::DeviceBinding bind(cards.rank(0).device);
+                    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                }
+                for (std::uint32_t round = 0; round < 4; ++round) {
+                    {
+                        ninfer::DeviceBinding bind(cards.rank(0).device);
+                        source.upload(round % 2 == 0 ? first : second);
+                    }
+                    destination.clear();
+                    {
+                        ninfer::DeviceBinding bind(cards.rank(0).device);
+                        CUDA_CHECK(cudaGraphLaunch(exec, from));
+                    }
+                    cards.synchronize();
+                    failures += expect_payload(destination.download(),
+                                               round % 2 == 0 ? first : second,
+                                               "a captured cross-card transfer delivers its bytes");
+                }
+                {
+                    ninfer::DeviceBinding bind(cards.rank(0).device);
+                    CUDA_CHECK(cudaGraphExecDestroy(exec));
+                    CUDA_CHECK(cudaGraphDestroy(graph));
+                }
+                {
+                    ninfer::DeviceBinding bind(cards.rank(0).device);
+                    CUDA_CHECK(cudaEventDestroy(fork));
+                }
+                {
+                    ninfer::DeviceBinding bind(cards.rank(1).device);
+                    CUDA_CHECK(cudaEventDestroy(join));
+                }
+            }
+        }
         CUDA_CHECK(cudaSetDevice(ctx.rank(0).device)); // the last context left another card current
     }
 
