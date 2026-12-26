@@ -45,15 +45,17 @@ namespace ninfer {
 // pass (`wait_filled`, and `recv`'s) pair with the send just issued in that same pass, so they are
 // always legal.
 //
-// Two transports, chosen once from the topology:
+// Three transports, chosen once from the topology:
 //   StagedHost  D2H into a pinned host slot, then H2D on the receiver. Works between any two cards,
 //               peer access or not, and is an ordinary graph node on both sides.
 //   Local       both ranks are the same physical device: a device-to-device copy through a device
 //               slot. Tests set `force_staged` to run the real protocol on one card.
-//
-// No direct peer transport yet: cudaMemcpyPeerAsync cannot be captured, and no card measured so far
-// (2x 3090 and 2x A4000, PCIe) exposes peer access to justify writing one.
-enum class LinkTransport { StagedHost, Local };
+//   PeerWrite   two cards with peer access in both directions: small payloads copy directly
+//               between the devices through cudaMemcpyAsync with cudaMemcpyDefault, while larger
+//               payloads stage through a pinned host slot. Both are ordinary graph memcpy nodes
+//               ordered by the link's existing event fences, so the protocol captures and replays
+//               without cudaMemcpyPeerAsync.
+enum class LinkTransport { StagedHost, Local, PeerWrite };
 
 struct StageLinkOptions {
     // Largest payload one slot carries.
@@ -84,6 +86,9 @@ public:
     [[nodiscard]] LinkTransport transport() const noexcept { return transport_; }
     [[nodiscard]] std::size_t slots() const noexcept { return slots_; }
     [[nodiscard]] std::size_t slot_bytes() const noexcept { return slot_bytes_; }
+    // Device memory the link holds: the whole ring for Local, only the small peer-copy slots for
+    // PeerWrite (its large payloads stage through pinned host slots), and none for StagedHost.
+    [[nodiscard]] std::size_t device_bytes() const noexcept;
     [[nodiscard]] std::size_t from_rank() const noexcept { return from_rank_; }
     [[nodiscard]] std::size_t to_rank() const noexcept { return to_rank_; }
 
@@ -109,6 +114,9 @@ public:
 private:
     struct Slot {
         void* data = nullptr;
+        // PeerWrite keeps a pinned host slot beside its device slot so large payloads can still
+        // stage through the host when that is faster.
+        void* host = nullptr;
         std::array<cudaEvent_t, kLinkPipelineDepth> filled{};
         std::array<cudaEvent_t, kLinkPipelineDepth> drained{};
         // The capture that made each `drained` event's most recent record call, or 0 for an eager

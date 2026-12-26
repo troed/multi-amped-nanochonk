@@ -956,9 +956,10 @@ struct Core {
             for (std::size_t r = 1; r < device.size(); ++r) {
                 down_links[r] = std::make_unique<StageLink>(device, 0, r, link_options);
                 up_links[r]   = std::make_unique<StageLink>(device, r, 0, link_options);
-                if (down_links[r]->transport() == LinkTransport::Local) {
-                    note_workspace(0, link_options.slot_bytes * link_options.slots);
-                    note_workspace(r, link_options.slot_bytes * link_options.slots);
+                const auto transport = down_links[r]->transport();
+                if (transport == LinkTransport::Local || transport == LinkTransport::PeerWrite) {
+                    note_workspace(0, down_links[r]->device_bytes());
+                    note_workspace(r, down_links[r]->device_bytes());
                 }
             }
             dense_exchange = std::make_unique<TensorParallelExchange>(
@@ -4027,7 +4028,15 @@ std::string Executor::tensor_parallel_routes() const {
         if (!p.dense_exchange) { return std::string{}; }
         std::string out = p.dense_exchange->describe();
         const auto link_name = [](LinkTransport transport) {
-            return transport == LinkTransport::Local ? "local" : "staged-host";
+            switch (transport) {
+            case LinkTransport::Local:
+                return "local";
+            case LinkTransport::PeerWrite:
+                return "peer-write";
+            case LinkTransport::StagedHost:
+                break;
+            }
+            return "staged-host";
         };
         for (std::size_t r = 1; r < p.device.size(); ++r) {
             if (!out.empty()) { out += "; "; }

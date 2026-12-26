@@ -4,6 +4,7 @@
 #include "core/device_wait.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -45,10 +46,22 @@ unsigned long long capture_id(cudaStream_t stream) {
     return status == cudaStreamCaptureStatusActive ? id : 0;
 }
 
+// PeerWrite is a hybrid: small payloads (decode residual, latent, positions, head gather) copy
+// directly between the devices, while larger payloads (prompt GDN state and KV rows) stage through
+// the pinned host slot, where the two-copy pipeline measured faster than a peer copy.
+constexpr std::size_t kPeerWriteMaxBytes = 128U << 10;
+
 std::size_t pieces_for(LinkTransport transport, std::size_t bytes) {
-    // A device-to-device slot has no second copy to overlap with.
+    // A local device-to-device slot has no second copy to overlap with.
     if (transport == LinkTransport::Local || bytes < kLinkMinimumPipelinedBytes) { return 1; }
     return kLinkPipelineDepth;
+}
+
+// PeerWrite copies directly between the two devices. cudaMemcpyAsync with cudaMemcpyDefault
+// resolves the peer pointers and is capturable as a memcpy node; cudaMemcpyPeerAsync is not.
+void launch_peer_copy(void* destination, const void* source, std::size_t bytes,
+                      cudaStream_t stream) {
+    check(cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDefault, stream), "peer copy");
 }
 
 } // namespace
@@ -65,9 +78,12 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
     }
     from_device_ = context.rank(from_rank).device;
     to_device_   = context.rank(to_rank).device;
-    transport_   = (from_device_ == to_device_ && !options.force_staged)
-                       ? LinkTransport::Local
-                       : LinkTransport::StagedHost;
+    const bool peer =
+        !options.force_staged && from_device_ != to_device_ &&
+        context.peer_access(from_rank, to_rank) && context.peer_access(to_rank, from_rank);
+    transport_ = (from_device_ == to_device_ && !options.force_staged)
+                     ? LinkTransport::Local
+                     : (peer ? LinkTransport::PeerWrite : LinkTransport::StagedHost);
     ring_.resize(slots_);
 
     try {
@@ -79,7 +95,17 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
                       "cudaHostAlloc");
             } else {
                 DeviceBinding bind(to_device_);
-                check_allocation(cudaMalloc(&slot.data, slot_bytes_), "cudaMalloc");
+                // A PeerWrite device slot only ever carries a direct peer copy, which is limited
+                // to kPeerWriteMaxBytes; larger payloads use the pinned host slot beside it.
+                const std::size_t device_bytes =
+                    transport_ == LinkTransport::PeerWrite
+                        ? std::min(slot_bytes_, kPeerWriteMaxBytes)
+                        : slot_bytes_;
+                check_allocation(cudaMalloc(&slot.data, device_bytes), "cudaMalloc");
+                if (transport_ == LinkTransport::PeerWrite) {
+                    check(cudaHostAlloc(&slot.host, slot_bytes_, cudaHostAllocPortable),
+                          "cudaHostAlloc");
+                }
             }
             // Events cannot be created while a stream is capturing, so every fence a slot will
             // ever need exists up front. `filled` belongs to the sender's device and `drained` to
@@ -107,6 +133,15 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
 
 StageLink::~StageLink() { release(); }
 
+std::size_t StageLink::device_bytes() const noexcept {
+    switch (transport_) {
+    case LinkTransport::Local: return slots_ * slot_bytes_;
+    case LinkTransport::PeerWrite: return slots_ * std::min(slot_bytes_, kPeerWriteMaxBytes);
+    case LinkTransport::StagedHost: break;
+    }
+    return 0;
+}
+
 void StageLink::release() noexcept {
     for (Slot& slot : ring_) {
         {
@@ -116,7 +151,7 @@ void StageLink::release() noexcept {
         {
             DeviceBinding bind(to_device_);
             for (cudaEvent_t& event : slot.drained) { destroy_event(event); }
-            if (slot.data != nullptr && transport_ == LinkTransport::Local) {
+            if (slot.data != nullptr && transport_ != LinkTransport::StagedHost) {
                 (void)ninfer::free_device_memory(slot.data);
                 slot.data = nullptr;
             }
@@ -124,6 +159,10 @@ void StageLink::release() noexcept {
         if (slot.data != nullptr) {
             (void)ninfer::free_host_memory(slot.data);
             slot.data = nullptr;
+        }
+        if (slot.host != nullptr) {
+            (void)ninfer::free_host_memory(slot.host);
+            slot.host = nullptr;
         }
     }
     ring_.clear();
@@ -165,21 +204,35 @@ void StageLink::check_slot(std::size_t slot, std::size_t bytes) const {
 void StageLink::send_payload(const void* source, std::size_t bytes, std::size_t slot,
                              cudaStream_t from_stream) {
     check_slot(slot, bytes);
-    const cudaMemcpyKind kind = transport_ == LinkTransport::StagedHost
-                                    ? cudaMemcpyDeviceToHost
-                                    : cudaMemcpyDeviceToDevice;
     DeviceBinding bind(from_device_);
-    check(cudaMemcpyAsync(ring_[slot].data, source, bytes, kind, from_stream), "send_payload");
+    const bool peer_copy = transport_ == LinkTransport::PeerWrite && bytes <= kPeerWriteMaxBytes;
+    if (peer_copy) {
+        launch_peer_copy(ring_[slot].data, source, bytes, from_stream);
+        return;
+    }
+    const bool staged = transport_ == LinkTransport::StagedHost ||
+                        transport_ == LinkTransport::PeerWrite;
+    void* const target = transport_ == LinkTransport::PeerWrite ? ring_[slot].host
+                                                                : ring_[slot].data;
+    const cudaMemcpyKind kind = staged ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+    check(cudaMemcpyAsync(target, source, bytes, kind, from_stream), "send_payload");
 }
 
 void StageLink::recv_payload(void* destination, std::size_t bytes, std::size_t slot,
                              cudaStream_t to_stream) {
     check_slot(slot, bytes);
-    const cudaMemcpyKind kind = transport_ == LinkTransport::StagedHost
-                                    ? cudaMemcpyHostToDevice
-                                    : cudaMemcpyDeviceToDevice;
     DeviceBinding bind(to_device_);
-    check(cudaMemcpyAsync(destination, ring_[slot].data, bytes, kind, to_stream), "recv_payload");
+    const bool peer_copy = transport_ == LinkTransport::PeerWrite && bytes <= kPeerWriteMaxBytes;
+    if (peer_copy) {
+        launch_peer_copy(destination, ring_[slot].data, bytes, to_stream);
+        return;
+    }
+    const bool staged = transport_ == LinkTransport::StagedHost ||
+                        transport_ == LinkTransport::PeerWrite;
+    const void* const source = transport_ == LinkTransport::PeerWrite ? ring_[slot].host
+                                                                      : ring_[slot].data;
+    const cudaMemcpyKind kind = staged ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    check(cudaMemcpyAsync(destination, source, bytes, kind, to_stream), "recv_payload");
 }
 
 void StageLink::wait_drained(std::size_t slot, cudaStream_t from_stream) {
@@ -226,21 +279,32 @@ void StageLink::send(const void* source, std::size_t bytes, std::size_t slot,
     wait_drained(slot, from_stream);
 
     Slot& target                  = ring_[slot];
+    const bool peer_copy          = transport_ == LinkTransport::PeerWrite &&
+                                    bytes <= kPeerWriteMaxBytes;
     const std::size_t pieces      = pieces_for(transport_, bytes);
     target.pieces                 = pieces;
     const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
-    const cudaMemcpyKind kind     = transport_ == LinkTransport::StagedHost
-                                        ? cudaMemcpyDeviceToHost
-                                        : cudaMemcpyDeviceToDevice;
+    const bool staged             = transport_ == LinkTransport::StagedHost ||
+                                    (transport_ == LinkTransport::PeerWrite && !peer_copy);
+    void* const slot_data         = transport_ == LinkTransport::PeerWrite && !peer_copy
+                                        ? target.host
+                                        : target.data;
+    const cudaMemcpyKind kind     = staged ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
     DeviceBinding bind(from_device_);
     for (std::size_t piece = 0; piece < pieces; ++piece) {
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
         const std::size_t length = std::min(piece_bytes, bytes - offset);
         if (length != 0) {
-            check(cudaMemcpyAsync(static_cast<std::byte*>(target.data) + offset,
-                                  static_cast<const std::byte*>(source) + offset, length, kind,
-                                  from_stream),
-                  "send");
+            if (peer_copy) {
+                launch_peer_copy(static_cast<std::byte*>(slot_data) + offset,
+                                 static_cast<const std::byte*>(source) + offset, length,
+                                 from_stream);
+            } else {
+                check(cudaMemcpyAsync(static_cast<std::byte*>(slot_data) + offset,
+                                      static_cast<const std::byte*>(source) + offset, length, kind,
+                                      from_stream),
+                      "send");
+            }
         }
         check(cudaEventRecord(target.filled[piece], from_stream), "send fence");
     }
@@ -251,11 +315,16 @@ void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
     check_slot(slot, bytes);
 
     Slot& source                  = ring_[slot];
+    const bool peer_copy          = transport_ == LinkTransport::PeerWrite &&
+                                    bytes <= kPeerWriteMaxBytes;
     const std::size_t pieces      = source.pieces;
     const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
-    const cudaMemcpyKind kind     = transport_ == LinkTransport::StagedHost
-                                        ? cudaMemcpyHostToDevice
-                                        : cudaMemcpyDeviceToDevice;
+    const bool staged             = transport_ == LinkTransport::StagedHost ||
+                                    (transport_ == LinkTransport::PeerWrite && !peer_copy);
+    const void* const slot_data   = transport_ == LinkTransport::PeerWrite && !peer_copy
+                                        ? source.host
+                                        : source.data;
+    const cudaMemcpyKind kind     = staged ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     DeviceBinding bind(to_device_);
     for (std::size_t piece = 0; piece < pieces; ++piece) {
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
@@ -264,10 +333,16 @@ void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
         // Read after the wait: only then is `to_stream` part of the capture the send was in.
         const unsigned long long capture = capture_id(to_stream);
         if (length != 0) {
-            check(cudaMemcpyAsync(static_cast<std::byte*>(destination) + offset,
-                                  static_cast<const std::byte*>(source.data) + offset, length,
-                                  kind, to_stream),
-                  "recv");
+            if (peer_copy) {
+                launch_peer_copy(static_cast<std::byte*>(destination) + offset,
+                                 static_cast<const std::byte*>(slot_data) + offset, length,
+                                 to_stream);
+            } else {
+                check(cudaMemcpyAsync(static_cast<std::byte*>(destination) + offset,
+                                      static_cast<const std::byte*>(slot_data) + offset, length,
+                                      kind, to_stream),
+                      "recv");
+            }
         }
         // Released piece by piece, so the sender's next use of this slot can start as soon as the
         // last piece has been read rather than when the whole transfer is done.
