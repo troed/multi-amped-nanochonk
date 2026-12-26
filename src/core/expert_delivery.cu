@@ -1599,9 +1599,12 @@ struct ExpertDelivery::Impl {
         fxs_head[seg] = s;
         ++fxs_count[seg];
     }
+    // The protected segment holds nine tenths of the cache slots: on Mistral 5 Nano (3x RTX A2000,
+    // host experts, FXS) 90% cut swaps 16-26% and raised decode 3-5% over 80%, while 95% lost
+    // swaps and long-context decode.
     void fxs_slru_balance() {
         const auto total = fxs_count[1] + fxs_count[2];
-        const auto target = total * 4 / 5;
+        const auto target = total * 9 / 10;
         while (fxs_count[2] > target && fxs_tail[2] >= 0) {
             const auto s = fxs_tail[2];
             fxs_slru_remove(s);
@@ -1649,7 +1652,7 @@ struct ExpertDelivery::Impl {
             return a.expert < b.expert;
         });
         const auto n = placed.size();
-        const auto protected_n = n * 4 / 5;
+        const auto protected_n = n * 9 / 10;
         for (std::size_t i = protected_n; i-- > 0;) {
             fxs_slru_push_head(placed[i].slot, 2);
         }
