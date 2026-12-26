@@ -1468,6 +1468,13 @@ struct Core {
                                                      : 0.0;
             }
             const double all = double(expert_slot()) * experts * double(model.banks.size());
+            // The marginal benefit of cache room grows with the room a rank already has: its hit
+            // rate is higher, so an extra slot saves more copies. Lift each room by 3/8 of its
+            // deviation from the mean (the sum is unchanged, so the bus shares stay the same).
+            // On three RTX A2000s this turned 164/223/125 experts into 154/235/123, which measured
+            // best across short, long and cached decode; 143/246/123 and 128/260/124 were worse.
+            const double mean = std::accumulate(room.begin(), room.end(), 0.0) / double(room.size());
+            for (double& held : room) { held += (held - mean) * 3.0 / 8.0; }
             weights = rank_delivery_shares(device, room, all);
         }
         if (weights.size() != device.size()) {
