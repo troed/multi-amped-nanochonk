@@ -1508,7 +1508,7 @@ struct Core {
     static constexpr std::size_t span_row = 3 * hidden * sizeof(float); // a token's residual
 
     // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit beside two
-    // whole-layer banks: beside an automatic expert cache in an eighth of its memory, which the
+    // whole-layer banks: beside an automatic expert cache in a sixth of its memory, which the
     // span's other chunks must save in copies, beside a fixed one in half the memory left.
     std::uint32_t plan_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
@@ -1530,7 +1530,7 @@ struct Core {
             const std::uint64_t extra  = std::uint64_t(tokens - chunk) * span_row;
             const std::uint64_t others = (tokens + chunk - 1) / chunk - 1;
             if (options.expert_cache_bytes ? 2 * extra <= room
-                                           : 8 * extra <= room && others * (all - cache) > extra) {
+                                           : 6 * extra <= room && others * (all - cache) > extra) {
                 return tokens;
             }
         }
