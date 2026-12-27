@@ -261,22 +261,22 @@ One cell takes one token. Each row has an extra separator, with an image end tok
 row. The default upper bound is 3025 cells per image. The processor also applies the context
 limit. Causal scoring accepts text.
 
-Without `--spec`, one request at a time with its experts on the GPU, in RAM on Volta and newer
-cards, or on disk on those with at least 30 GiB of memory, drafts two tokens a round with the MTP
-block. With RAM or disk experts a round ends at the first draft at or below 0.5
-(`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it off. Beside the drafts a
+Without `--spec`, up to eight slots (`--max-concurrency`) with its experts on the GPU or in RAM
+on Volta and newer cards, and one slot with them on disk on those with at least 30 GiB of memory,
+draft two tokens a round with the MTP block. With RAM or disk experts a round ends at the first
+draft at or below 0.5 (`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it off. Beside the drafts a
 round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which proposes where the reply
 repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens of code, prose,
 arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0 tok/s with it and
 234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1, 240.2 and 217.7
 against 206.6, 197.6, 235.4 and 221.2 with RAM experts, and 209.3, 212.2, 243.6 and 220.0 against
-209.4, 199.4, 238.2 and 221.0 with disk experts. With RAM experts two requests at once draft too:
-on an RTX 3090, two clients each sending those four prompts for 512 tokens decoded 120.2 tok/s
-together against 109.7 without drafts, and 117.7 against 108.7 at the release's sampling; four
-clients decoded 125.5 against 137.2 and eight 182.2 against 188.9, so more requests run without
-drafts, as several requests do with device or disk experts. Disk experts on cards with less
-memory and RAM experts on Pascal run without drafts: a verification needs more experts than a
-step, and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
+209.4, 199.4, 238.2 and 221.0 with disk experts. Several slots draft with device and host experts:
+on an RTX 3090 with host experts, clients that sent file edits, chats and JSON lists decoded 236,
+170 and 199 tok/s together against 132, 155 and 148 without drafts for two of them, 239, 220 and
+282 against 190, 214 and 240 for four, and on eight slots 228, 258 and 282 against 218, 257 and
+264 for six and 236, 302 and 312 against 239, 305 and 315 for eight. Several slots with disk
+experts, disk experts on cards with less memory and RAM experts on Pascal run without drafts: a
+verification needs more experts than a step, and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
 256 new tokens, two drafts decoded 125.2 instead of 110.2 tok/s on an RTX 5090 and 55.6 instead of
 49.4 on a Tesla V100 32 GB, both with about 60% of the experts in their caches, but 42.1 instead of
 44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding
