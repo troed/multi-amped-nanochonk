@@ -738,8 +738,7 @@ struct Core {
         reserve(weights, n * routes * sizeof(float));
         if (options.max_context > index_top) {
             index_rows = kernels::index_rows(options.max_context, n);
-            reserve(scores, index_rows * std::size_t(kernels::index_stride(options.max_context)) *
-                                sizeof(unsigned));
+            reserve(scores, kernels::index_workspace_bytes(options.max_context, index_rows));
             reserve(top, n * index_top * sizeof(int));
         }
         if (sealed_kv) {
@@ -880,6 +879,7 @@ struct Core {
         }
         if (replicated()) {
             const std::size_t dense_tokens = std::size_t(kDenseTokens);
+            const int dense_rows           = std::min(index_rows, kDenseTokens);
             for (std::size_t r = 0; r < rank_count(); ++r) {
                 RankBinding bind(device, r);
                 auto& dr = dense_ranks[r];
@@ -892,16 +892,9 @@ struct Core {
                 reserve_at(r, dr.positions, kSpanChunks * sizeof(int));
                 reserve_at(r, dr.scratch, scratch_bytes(dense_tokens));
                 if (options.max_context > index_top) {
-                    // Rank 0 keeps full-call-scale dense buffers; a peer only runs dense
-                    // calls of at most kDenseTokens rows.
-                    const std::size_t score_rows =
-                        r == 0 ? std::max<std::size_t>(std::size_t(index_rows), dense_tokens)
-                               : dense_tokens;
                     reserve_at(r, dr.scores,
-                               score_rows *
-                                   std::size_t(kernels::index_stride(options.max_context)) *
-                                   sizeof(unsigned));
-                    reserve_at(r, dr.top, score_rows * index_top * sizeof(int));
+                               kernels::index_workspace_bytes(options.max_context, dense_rows));
+                    reserve_at(r, dr.top, std::size_t(dense_rows) * index_top * sizeof(int));
                 }
             }
             // Every peer's dense stream has its own cuBLAS handle, workspace and decoded words.

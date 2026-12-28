@@ -1542,7 +1542,8 @@ void attention(int base, int n, bool fp8, bool round_kv, bool splits = false, bo
     constexpr int C = k::cache_width, H = G::index_heads, QW = G::query_heads * 256;
     const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
     Array<int> pos(1), top(n * index_top);
-    Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
+    Array<unsigned> scores((k::index_workspace_bytes(end, rows) + sizeof(unsigned) - 1) /
+                           sizeof(unsigned));
     Array<float> parts(std::size_t(n) * k::attention_parts<G>);
     Array<unsigned char> cache(std::size_t(end) * row);
     Array<B> q(n * QW), keys(n * 256), v(n * 256), iq(n * H * 128), ik(n * 128), iw(n * H),
@@ -1725,7 +1726,8 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     const RowLayout layout = row_layout(form);
     const int end = base + n, rows = n < 16 ? n : 32;
     Array<int> pos(1), first(1), top(n * index_top);
-    Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
+    Array<unsigned> scores((k::index_workspace_bytes(end, rows) + sizeof(unsigned) - 1) /
+                           sizeof(unsigned));
     Array<float> parts(std::size_t(n) * k::attention_parts<G>);
     Array<unsigned char> cache(std::size_t(end) * layout.bytes);
     Array<B> q(n * QW), iq(n * H * 128), iw(n * H), y(n * QW), keys(std::size_t(end) * 256),
@@ -1877,6 +1879,115 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     }
 }
 
+// The streaming key-slice selection and the full-row selection pick the same top-2048 positions,
+// byte for byte, including untouched rows whose visible count is at most index_top and ties that
+// span slices.
+template <class G>
+void selection_parity() {
+    constexpr int H = G::index_heads;
+    auto run = [&](KvForm form, const std::string& name, int base, int n, int rows, bool ties) {
+        const int end = base + n;
+        const int width = row_layout(form).bytes;
+        Array<int> pos(1), legacy_top(n * index_top), fused_top(n * index_top);
+        pos[0] = base;
+        pos.upload();
+        const std::size_t words =
+            (k::index_workspace_bytes(end, rows) + sizeof(unsigned) - 1) / sizeof(unsigned);
+        Array<unsigned> legacy_scores(words), fused_scores(words);
+        Array<unsigned char> cache(std::size_t(end) * width);
+        Array<B> iq(n * H * 128), iw(n * H);
+        std::mt19937 own(0x5eedU + base * 17U + n * 3U + (ties ? 1U : 0U));
+        iq.random(.02f, own);
+        iw.random(.05f, own);
+        for (int t = 0; t < n; ++t) {
+            for (int i = 0; i < index_top; ++i) {
+                legacy_top[t * index_top + i] = 0x5a5a5a5a;
+                fused_top[t * index_top + i] = 0x5a5a5a5a;
+            }
+        }
+        legacy_top.upload();
+        fused_top.upload();
+        const RowLayout layout = row_layout(form);
+        if (form == KvForm::Bf16) {
+            std::vector<B> key(128);
+            for (int p = 0; p < end; ++p) {
+                if (!ties || p == 0) {
+                    for (int i = 0; i < 128; ++i) {
+                        key[i] = B(std::uniform_real_distribution<float>(-2.f, 2.f)(own));
+                    }
+                }
+                auto* row = reinterpret_cast<B*>(&cache[std::size_t(p) * width]);
+                std::copy(key.begin(), key.end(), row + 512);
+            }
+        } else {
+            std::vector<unsigned char> key(128);
+            unsigned char scale = 127;
+            for (int p = 0; p < end; ++p) {
+                if (!ties || p == 0) {
+                    for (int i = 0; i < 128; ++i) {
+                        key[i] = e4m3(std::uniform_real_distribution<double>(-2., 2.)(own));
+                    }
+                    scale = static_cast<unsigned char>(
+                        124 + std::uniform_int_distribution<int>(0, 6)(own));
+                }
+                auto* row = &cache[std::size_t(p) * width];
+                std::fill_n(row, width, 0);
+                std::copy(key.begin(), key.end(), row + layout.index);
+                row[layout.index_scale] = scale;
+            }
+        }
+        cache.upload();
+        const auto a = [&](Array<unsigned>& scores, Array<int>& top) {
+            k::Attention out{};
+            out.idx_q = iq.p();
+            out.idx_weight = iw.p();
+            out.scores = scores.p();
+            out.top = top.p();
+            out.form = form;
+            return out;
+        };
+        k::Attention legacy = a(legacy_scores, legacy_top);
+        k::Attention fused = a(fused_scores, fused_top);
+        k::select_positions<G>(legacy, cache.p(), pos.p(), end, rows, n, nullptr, false);
+        k::select_positions<G>(fused, cache.p(), pos.p(), end, rows, n, nullptr, true);
+        legacy_top.load();
+        fused_top.load();
+        expect(std::memcmp(legacy_top.host.data(), fused_top.host.data(),
+                           legacy_top.host.size() * sizeof(int)) == 0,
+               std::string(G::name) + " selection fusion: " + name + " base=" +
+                   std::to_string(base) + " n=" + std::to_string(n) + " rows=" +
+                   std::to_string(rows));
+        for (int t = 0; t < n; ++t) {
+            const int count = base + t + 1;
+            if (count <= index_top) {
+                for (int i = 0; i < index_top; ++i) {
+                    expect(fused_top[t * index_top + i] == 0x5a5a5a5a,
+                           std::string(G::name) + " selection fusion wrote a short row: " + name);
+                }
+            } else {
+                expect(std::is_sorted(&fused_top[t * index_top],
+                                      &fused_top[t * index_top] + index_top),
+                       std::string(G::name) + " selection fusion order: " + name);
+            }
+        }
+    };
+    for (const auto& [form, name] :
+         {std::tuple{KvForm::Exact, "Exact"}, std::tuple{KvForm::Bf16, "Bf16"},
+          std::tuple{KvForm::K8v4, "K8v4"}, std::tuple{KvForm::Nvfp4, "Nvfp4"},
+          std::tuple{KvForm::Rk8v4, "Rk8v4"}, std::tuple{KvForm::Rk4v4, "Rk4v4"},
+          std::tuple{KvForm::Rk4v4E8, "Rk4v4E8"}, std::tuple{KvForm::Rk2v4E8, "Rk2v4E8"},
+          std::tuple{KvForm::Index, "Index"}}) {
+        run(form, name, 20000, 17, 16, false);
+        run(form, name, index_top - 20, 41, 32, false);
+    }
+    for (const KvForm form : {KvForm::Exact, KvForm::Bf16, KvForm::Index}) {
+        run(form, "ties", 20000, 9, 16, true);
+        run(form, "ties-slice", 16380, 17, 16, true);
+        run(form, "short", 500, 9, 16, false);
+        run(form, "short-legacy", 500, 9, 8, false);
+    }
+}
+
 // Every attention form and both a decode-piece call and a wide call agree bit for bit between a
 // full query-head call and each local range of query heads.
 template <class G>
@@ -1918,7 +2029,8 @@ void same_widths(KvForm form, int base) {
     constexpr int H = G::index_heads, QW = G::query_heads * 256, most = k::piece_tokens;
     const int end = base + most;
     Array<int> pos(1), first(1), top(most * index_top);
-    Array<unsigned> scores(std::size_t(most) * k::index_stride(end));
+    Array<unsigned> scores((k::index_workspace_bytes(end, most) + sizeof(unsigned) - 1) /
+                           sizeof(unsigned));
     Array<float> parts(std::size_t(most) * k::attention_parts<G>);
     Array<unsigned char> cache(std::size_t(end) * row_layout(form).bytes);
     Array<B> q(most * QW), iq(most * H * 128), iw(most * H), y(most * QW),
@@ -2210,6 +2322,7 @@ void geometry(bool wide_calls) {
         same_widths<G>(form, 300);
         same_widths<G>(form, index_top + 700);
     }
+    selection_parity<G>();
     draft<G>();
     split_query_heads<G>();
     std::cout << G::name << " kernels passed\n";

@@ -251,14 +251,20 @@ void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const i
                    cudaStream_t stream);
 
 // The score row of a context -- its keys' scores and the largest of every 32 -- and the rows a
-// workspace for calls of n tokens holds (attention.cu).
+// workspace for calls of n tokens holds (attention.cu). Calls at most index_fused_min_tokens wide
+// keep the full-row selected workspace; wider calls stream key slices of index_slice_keys and keep
+// only per-token candidates. index_workspace_bytes holds whichever path a call of up to `rows`
+// rows can use; index_rows caps a prefill call's scoring batches at 256 rows.
 inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; }
 inline constexpr int index_stride(int context) { return index_keys(context) / 32 * 33; }
+inline constexpr int index_fused_min_tokens = 8;
+inline constexpr int index_slice_keys      = 8192;
 
 int index_rows(int context, int n);
+std::size_t index_workspace_bytes(int context, int rows);
 template <class G>
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
-                      cudaStream_t stream);
+                      cudaStream_t stream, bool fused = true);
 // The attention on tensor cores; false on a card without those instructions, and on Turing for all
 // but E4M3 rows in calls of more than piece_tokens tokens. A call of a few tokens divides each
 // token's positions, `parts` holding attention_parts_for(local query heads) values a token.

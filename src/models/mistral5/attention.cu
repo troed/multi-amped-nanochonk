@@ -31,6 +31,24 @@ __device__ __forceinline__ unsigned sortable(float f) {
     return u ^ ((u & 0x80000000U) ? ~0U : 0x80000000U);
 }
 
+// Where a fused scoring kernel puts the scores that can still be in a token's top selection, in
+// the key's slot of the current slice. A key that does not pass the token's threshold is dropped.
+struct IndexSink {
+    unsigned* fresh_scores        = nullptr; // [rows][index_slice_keys]
+    unsigned char* fresh_valid    = nullptr; // [rows][index_slice_keys], zeroed per slice
+    const unsigned* threshold     = nullptr; // [rows]
+    int slice_start               = 0;
+    int slice_end                 = 0;
+    int capacity                  = 0;
+    bool active                   = false;
+};
+
+__device__ __forceinline__ void sink_store(unsigned* fresh_row, unsigned char* valid_row, int slot,
+                                           unsigned value) {
+    fresh_row[slot] = value;
+    valid_row[slot] = 1;
+}
+
 // Volta's m8n8k4 product with FP32 sums, B column-major or, with RowB, row-major; in the 70 image
 // only.
 template <bool RowB>
@@ -67,7 +85,7 @@ constexpr int kIndexTokens = 16, kIndexKeys = 64, kIndexPitch = 136;
 template <class G, bool Fp8>
 __global__ void __launch_bounds__(128)
     index_tc_kernel(Attention a, const void* __restrict__ cache, const int* position, int first,
-                    int rows, int keys_end, int stride) {
+                    int rows, int keys_end, int stride, IndexSink sink) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     constexpr int H = G::index_heads, M = H / 2; // heads, and row tiles a warp
     static_assert(H * kIndexTokens <= 2 * kIndexKeys);
@@ -78,15 +96,19 @@ __global__ void __launch_bounds__(128)
     const int t0     = first + int(blockIdx.y) * kIndexTokens;
     const int tokens = min(kIndexTokens, rows - int(blockIdx.y) * kIndexTokens);
     const int end    = *position + t0 + tokens; // of the last token
-    const auto load  = [&](int tile) {
-        if (tile * kIndexKeys < end) {
+    const int limit_end = sink.active ? min(end, sink.slice_end) : end;
+    const int tile0 =
+        (sink.active ? sink.slice_start / kIndexKeys : 0) + int(blockIdx.x);
+    if (tile0 * kIndexKeys >= limit_end) { return; }
+    const auto load  = [&](int tile, int buffer) {
+        if (tile * kIndexKeys < limit_end) {
 #    pragma unroll
             for (int i = 0; i < kIndexKeys * 16 / 128; ++i) {
                 const int row = (i * 128 + tid) / 16, piece = tid % 16;
-                if (tile * kIndexKeys + row >= end) { continue; } // past the cache's capacity
+                if (tile * kIndexKeys + row >= limit_end) { continue; } // past the cache's capacity
                 const B* from = static_cast<const B*>(cache) +
                                 std::int64_t(tile * kIndexKeys + row) * cache_width + 512 + 8 * piece;
-                cp_async<16, Cache::cg>(&ks[tile / gridDim.x & 1][row][8 * piece], from);
+                cp_async<16, Cache::cg>(&ks[buffer][row][8 * piece], from);
             }
         }
         cp_commit();
@@ -100,7 +122,7 @@ __global__ void __launch_bounds__(128)
             const int piece = i * 128 + tid, key = tile * kIndexKeys + piece / 8;
             codes[i]        = make_uint4(0, 0, 0, 0);
             scale[i]        = 0;
-            if (key < end) {
+            if (key < limit_end) {
                 const auto* row =
                     static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
                 codes[i] = __ldcg(
@@ -135,8 +157,18 @@ __global__ void __launch_bounds__(128)
     for (int h = 0; h < H; ++h) {
         w[h] = token < tokens ? get(a.idx_weight, H * (t0 + token) + h) : 0.f;
     }
-    auto* scores = a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + token) * stride;
-    auto* most   = scores + keys_end;
+    auto* scores =
+        sink.active ? nullptr
+                    : a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + token) * stride;
+    auto* most = sink.active ? nullptr : scores + keys_end;
+    const int token_end = *position + t0 + token + 1;
+    const int row_token = int(blockIdx.y) * kIndexTokens + token;
+    const bool publish  = sink.active && token < tokens && token_end > index_top;
+    const unsigned cut  = publish ? sink.threshold[row_token] : 0U;
+    unsigned* const fresh_row =
+        publish ? sink.fresh_scores + std::int64_t(row_token) * sink.capacity : nullptr;
+    unsigned char* const valid_row =
+        publish ? sink.fresh_valid + std::int64_t(row_token) * sink.capacity : nullptr;
     unsigned q[8][M][4];
     __syncthreads();
 #    pragma unroll
@@ -147,23 +179,23 @@ __global__ void __launch_bounds__(128)
                               16 * (i / M) + 8 * (lane >> 4)));
     }
     __syncthreads(); // every warp holds its queries
-    int tile = blockIdx.x;
+    int tile = tile0, step = 0;
     if constexpr (Fp8) {
         fetch(tile);
         put(0);
     } else {
-        load(tile);
+        load(tile, 0);
     }
-    for (; tile * kIndexKeys < end; tile += gridDim.x) {
+    for (; tile * kIndexKeys < limit_end; tile += gridDim.x, ++step) {
         if constexpr (Fp8) {
             __syncthreads(); // this tile is in place, and the one before it is read
             fetch(tile + gridDim.x);
         } else {
             cp_wait<0>();
             __syncthreads(); // this tile has landed, and the one before it is read
-            load(tile + gridDim.x);
+            load(tile + gridDim.x, (step + 1) & 1);
         }
-        const auto& keys = ks[tile / gridDim.x & 1];
+        const auto& keys = ks[step & 1];
         float c[M][4][4];
 #    pragma unroll
         for (int i = 0; i < 16 * M; ++i) { c[i / 16][i / 4 % 4][i % 4] = 0.f; }
@@ -195,16 +227,29 @@ __global__ void __launch_bounds__(128)
                 }
             }
             const uint2 v = make_uint2(sortable(z[0]), sortable(z[1]));
-            largest       = max(largest, max(v.x, v.y));
-            if (token < tokens) {
-                *reinterpret_cast<uint2*>(scores + tile * kIndexKeys + 32 * wn + 8 * n +
-                                          2 * (lane & 3)) = v;
+            if (sink.active) {
+                if (publish) {
+                    const int pos  = tile * kIndexKeys + 32 * wn + 8 * n + 2 * (lane & 3);
+                    const int slot = pos - sink.slice_start;
+                    if (pos < token_end && v.x > cut) { sink_store(fresh_row, valid_row, slot, v.x); }
+                    if (pos + 1 < token_end && v.y > cut) {
+                        sink_store(fresh_row, valid_row, slot + 1, v.y);
+                    }
+                }
+            } else {
+                largest = max(largest, max(v.x, v.y));
+                if (token < tokens) {
+                    *reinterpret_cast<uint2*>(scores + tile * kIndexKeys + 32 * wn + 8 * n +
+                                              2 * (lane & 3)) = v;
+                }
             }
         }
-        largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 1));
-        largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
-        if (token < tokens && !(lane & 3)) { most[2 * tile + wn] = largest; }
-        if constexpr (Fp8) { put((tile / gridDim.x & 1) ^ 1); }
+        if (!sink.active) {
+            largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 1));
+            largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
+            if (token < tokens && !(lane & 3)) { most[2 * tile + wn] = largest; }
+        }
+        if constexpr (Fp8) { put((step + 1) & 1); }
     }
 #endif
 }
@@ -217,7 +262,7 @@ __global__ void __launch_bounds__(128)
 template <class G>
 __global__ void __launch_bounds__(128)
     index_f16_kernel(Attention a, const void* __restrict__ cache, const int* position, int first,
-                     int rows, int keys_end, int stride) {
+                     int rows, int keys_end, int stride, IndexSink sink) {
 #if defined(NINFER_SM75_DEVICE)
     constexpr int H = G::index_heads, M = H / 2, R = H * kIndexTokens; // R: query rows
     static_assert(R <= 2 * kIndexKeys && R <= 128);
@@ -229,6 +274,10 @@ __global__ void __launch_bounds__(128)
     const int t0     = first + int(blockIdx.y) * kIndexTokens;
     const int tokens = min(kIndexTokens, rows - int(blockIdx.y) * kIndexTokens);
     const int end    = *position + t0 + tokens; // of the last token
+    const int limit_end = sink.active ? min(end, sink.slice_end) : end;
+    const int tile0 =
+        (sink.active ? sink.slice_start / kIndexKeys : 0) + int(blockIdx.x);
+    if (tile0 * kIndexKeys >= limit_end) { return; }
     // Row r of the queries: token r / (8 H) * 8 + r % 8, head r % (8 H) / 8.
     const auto query = [&](int r) -> const B* {
         const int token = r / (8 * H) * 8 + r % 8, h = r % (8 * H) / 8;
@@ -260,7 +309,7 @@ __global__ void __launch_bounds__(128)
             const int piece = i * 128 + tid, key = tile * kIndexKeys + piece / 8;
             codes[i]        = make_uint4(0, 0, 0, 0);
             scale[i]        = 0;
-            if (key < end) {
+            if (key < limit_end) {
                 const auto* row =
                     static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
                 codes[i] = __ldcg(
@@ -317,8 +366,18 @@ __global__ void __launch_bounds__(128)
         const int f = factors[8 * H * wm + 8 * h + g];
         w[h] = token < tokens ? ldexpf(get(a.idx_weight, H * (t0 + token) + h), -f) : 0.f;
     }
-    auto* scores = a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + token) * stride;
-    auto* most   = scores + keys_end;
+    auto* scores =
+        sink.active ? nullptr
+                    : a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + token) * stride;
+    auto* most = sink.active ? nullptr : scores + keys_end;
+    const int token_end = *position + t0 + token + 1;
+    const int row_token = int(blockIdx.y) * kIndexTokens + token;
+    const bool publish  = sink.active && token < tokens && token_end > index_top;
+    const unsigned cut  = publish ? sink.threshold[row_token] : 0U;
+    unsigned* const fresh_row =
+        publish ? sink.fresh_scores + std::int64_t(row_token) * sink.capacity : nullptr;
+    unsigned char* const valid_row =
+        publish ? sink.fresh_valid + std::int64_t(row_token) * sink.capacity : nullptr;
     unsigned q[8][M][4];
     __syncthreads();
 #    pragma unroll
@@ -329,13 +388,13 @@ __global__ void __launch_bounds__(128)
                               16 * (i / M) + 8 * (lane >> 4)));
     }
     __syncthreads(); // every warp holds its queries
-    int tile = blockIdx.x;
+    int tile = tile0, step = 0;
     fetch(tile);
     put(0);
-    for (; tile * kIndexKeys < end; tile += gridDim.x) {
+    for (; tile * kIndexKeys < limit_end; tile += gridDim.x, ++step) {
         __syncthreads(); // this tile is in place, and the one before it is read
         fetch(tile + gridDim.x);
-        const int buffer = tile / gridDim.x & 1;
+        const int buffer = step & 1;
         const auto& keys = ks[buffer];
         float c[M][4][4];
 #    pragma unroll
@@ -371,14 +430,27 @@ __global__ void __launch_bounds__(128)
             const int col = 32 * wn + 8 * n + 2 * (lane & 3);
             const uint2 v = make_uint2(sortable(z[0] * column[buffer][col]),
                                        sortable(z[1] * column[buffer][col + 1]));
-            largest       = max(largest, max(v.x, v.y));
-            if (token < tokens) {
-                *reinterpret_cast<uint2*>(scores + tile * kIndexKeys + col) = v;
+            if (sink.active) {
+                if (publish) {
+                    const int pos  = tile * kIndexKeys + col;
+                    const int slot = pos - sink.slice_start;
+                    if (pos < token_end && v.x > cut) { sink_store(fresh_row, valid_row, slot, v.x); }
+                    if (pos + 1 < token_end && v.y > cut) {
+                        sink_store(fresh_row, valid_row, slot + 1, v.y);
+                    }
+                }
+            } else {
+                largest = max(largest, max(v.x, v.y));
+                if (token < tokens) {
+                    *reinterpret_cast<uint2*>(scores + tile * kIndexKeys + col) = v;
+                }
             }
         }
-        largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 1));
-        largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
-        if (token < tokens && !(lane & 3)) { most[2 * tile + wn] = largest; }
+        if (!sink.active) {
+            largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 1));
+            largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
+            if (token < tokens && !(lane & 3)) { most[2 * tile + wn] = largest; }
+        }
         put(buffer ^ 1);
     }
 #endif
@@ -394,7 +466,7 @@ __global__ void __launch_bounds__(128)
 template <class G>
 __global__ void __launch_bounds__(128)
     index_hmma_kernel(Attention a, const void* __restrict__ cache, const int* position, int first,
-                      int rows, int keys_end, int stride) {
+                      int rows, int keys_end, int stride, IndexSink sink) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int H = G::index_heads, P = H / 4; // passes of four heads
     static_assert(H % 4 == 0);
@@ -406,6 +478,10 @@ __global__ void __launch_bounds__(128)
     const int t0     = first + int(blockIdx.y) * kIndexTokens;
     const int tokens = min(kIndexTokens, rows - int(blockIdx.y) * kIndexTokens);
     const int end    = *position + t0 + tokens; // of the last token
+    const int limit_end = sink.active ? min(end, sink.slice_end) : end;
+    const int tile0 =
+        (sink.active ? sink.slice_start / kIndexKeys : 0) + int(blockIdx.x);
+    if (tile0 * kIndexKeys >= limit_end) { return; }
     // The lane's query rows: token ta of the block, head 4 p + qp.
     const int ta = 8 * wm + (lane & 3) + 4 * hl;
     unsigned q[P][32][2];
@@ -451,7 +527,7 @@ __global__ void __launch_bounds__(128)
             const int piece = i * 128 + tid, key = tile * kIndexKeys + piece / 8;
             codes[i]        = make_uint4(0, 0, 0, 0);
             scale[i]        = 0;
-            if (key < end) {
+            if (key < limit_end) {
                 const auto* row =
                     static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
                 codes[i] = __ldcg(
@@ -496,13 +572,27 @@ __global__ void __launch_bounds__(128)
             }
         }
     }
-    int tile = blockIdx.x;
+    const int row0 = int(blockIdx.y) * kIndexTokens + r0, row1 = row0 + 2;
+    const int end0 = *position + t0 + r0 + 1, end1 = end0 + 2;
+    const bool pub0 = sink.active && r0 < tokens && end0 > index_top;
+    const bool pub1 = sink.active && r0 + 2 < tokens && end1 > index_top;
+    const bool pub[2] = {pub0, pub1};
+    const int end_arr[2] = {end0, end1};
+    const unsigned cut_arr[2] = {pub0 ? sink.threshold[row0] : 0U,
+                                 pub1 ? sink.threshold[row1] : 0U};
+    unsigned* const fresh_arr[2] = {
+        pub0 ? sink.fresh_scores + std::int64_t(row0) * sink.capacity : nullptr,
+        pub1 ? sink.fresh_scores + std::int64_t(row1) * sink.capacity : nullptr};
+    unsigned char* const valid_arr[2] = {
+        pub0 ? sink.fresh_valid + std::int64_t(row0) * sink.capacity : nullptr,
+        pub1 ? sink.fresh_valid + std::int64_t(row1) * sink.capacity : nullptr};
+    int tile = tile0, step = 0;
     fetch(tile);
     put(0);
-    for (; tile * kIndexKeys < end; tile += gridDim.x) {
+    for (; tile * kIndexKeys < limit_end; tile += gridDim.x, ++step) {
         __syncthreads(); // this tile is in place, and the one before it is read
         fetch(tile + gridDim.x);
-        const int buffer = tile / gridDim.x & 1;
+        const int buffer = step & 1;
         // The lane's key of each eight: 32 wn + 8 j + (lane & 3) + 4 hl.
         const __half* keys = &ks[buffer][32 * wn + (lane & 3) + 4 * hl][0];
         float c[P][4][8];
@@ -554,22 +644,40 @@ __global__ void __launch_bounds__(128)
             const int col = 32 * wn + 8 * qp + (i & 4) + (lane & 2), r = i >> 1 & 1;
             const uint2 x = make_uint2(sortable(z[i] * column[buffer][col]),
                                        sortable(z[i + 1] * column[buffer][col + 1]));
-            largest[r]    = max(largest[r], max(x.x, x.y));
-            if (r0 + 2 * r < tokens) {
-                *reinterpret_cast<uint2*>(
-                    a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + r0 + 2 * r) * stride +
-                    tile * kIndexKeys + col) = x;
+            const int token = r0 + 2 * r;
+            if (sink.active) {
+                if (pub[r]) {
+                    const int token_end = end_arr[r];
+                    const int pos       = tile * kIndexKeys + col;
+                    const int slot      = pos - sink.slice_start;
+                    if (pos < token_end && x.x > cut_arr[r]) {
+                        sink_store(fresh_arr[r], valid_arr[r], slot, x.x);
+                    }
+                    if (pos + 1 < token_end && x.y > cut_arr[r]) {
+                        sink_store(fresh_arr[r], valid_arr[r], slot + 1, x.y);
+                    }
+                }
+            } else {
+                largest[r] = max(largest[r], max(x.x, x.y));
+                if (token < tokens) {
+                    *reinterpret_cast<uint2*>(
+                        a.scores +
+                        std::int64_t(int(blockIdx.y) * kIndexTokens + token) * stride +
+                        tile * kIndexKeys + col) = x;
+                }
             }
         }
+        if (!sink.active) {
 #    pragma unroll
-        for (int r = 0; r < 2; ++r) {
+            for (int r = 0; r < 2; ++r) {
 #    pragma unroll
-            for (int m = 2; m <= 8; m *= 2) {
-                largest[r] = max(largest[r], __shfl_xor_sync(0xffffffff, largest[r], m));
-            }
-            if (r0 + 2 * r < tokens && !(lane & 14)) {
-                a.scores[std::int64_t(int(blockIdx.y) * kIndexTokens + r0 + 2 * r) * stride +
-                         keys_end + 2 * tile + wn] = largest[r];
+                for (int m = 2; m <= 8; m *= 2) {
+                    largest[r] = max(largest[r], __shfl_xor_sync(0xffffffff, largest[r], m));
+                }
+                if (r0 + 2 * r < tokens && !(lane & 14)) {
+                    a.scores[std::int64_t(int(blockIdx.y) * kIndexTokens + r0 + 2 * r) * stride +
+                             keys_end + 2 * tile + wn] = largest[r];
+                }
             }
         }
         put(buffer ^ 1);
@@ -580,9 +688,10 @@ __global__ void __launch_bounds__(128)
 // Each warp computes one index score at a time, on the cards before Ampere.
 template <class G, bool Fp8>
 __global__ void index_kernel(Attention a, const void* cache, const int* position, int first,
-                             int stride) {
+                             int stride, IndexSink sink) {
     constexpr int H = G::index_heads;
-    int t = first + blockIdx.y, end = *position + t + 1;
+    const int row = int(blockIdx.y);
+    int t = first + row, end = *position + t + 1;
     if (end <= index_top) { return; }
     int lane = threadIdx.x & 31;
     float q[H][4], w[H]; // lane's dims lane + 32 i of the heads' queries
@@ -593,7 +702,16 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
         for (int i = 0; i < 4; ++i) { q[h][i] = get(a.idx_q, (H * t + h) * 128 + 32 * i + lane); }
     }
     const RowLayout layout = row_layout(a.form);
-    for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
+    const bool publish = sink.active;
+    const unsigned cut = publish ? sink.threshold[row] : 0U;
+    unsigned* const fresh_row =
+        publish ? sink.fresh_scores + std::int64_t(row) * sink.capacity : nullptr;
+    unsigned char* const valid_row =
+        publish ? sink.fresh_valid + std::int64_t(row) * sink.capacity : nullptr;
+    const int start = (sink.active ? sink.slice_start : 0) + int(blockIdx.x) * 8 +
+                      int(threadIdx.x) / 32;
+    const int stop = sink.active ? min(end, sink.slice_end) : end;
+    for (int pos = start; pos < stop; pos += gridDim.x * 8) {
         float k[4];
         if constexpr (Fp8) {
             const auto* r =
@@ -623,7 +741,14 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
             for (int i = 0; i < 4; ++i) { dot += q[h][i] * k[i]; }
             score += fmaxf(0.f, warp_sum(dot)) * w[h];
         }
-        if (!lane) { a.scores[std::int64_t(blockIdx.y) * stride + pos] = sortable(score); }
+        if (!lane) {
+            const unsigned v = sortable(score);
+            if (sink.active) {
+                if (v > cut) { sink_store(fresh_row, valid_row, pos - sink.slice_start, v); }
+            } else {
+                a.scores[std::int64_t(row) * stride + pos] = v;
+            }
+        }
     }
 }
 
@@ -785,6 +910,239 @@ __global__ void __launch_bounds__(256)
     int* top = a.top + std::int64_t(t) * index_top;
     (void)compact(keys, m, smallest, index_top - more,
                   [&](int slot, int i, unsigned) { top[slot] = ids[i]; });
+}
+
+// One block a token: merges its kept candidates with the current slice's fresh candidates and
+// keeps the exact top index_top by sortable score, earliest position first. Kept positions precede
+// fresh positions and both are visited in position order, so equal scores retain the earliest
+// positions and `top_out` stays sorted by position. The last slice writes `top_out`.
+__global__ void __launch_bounds__(256)
+    index_merge_kernel(const unsigned* __restrict__ fresh_scores,
+                       unsigned char* __restrict__ fresh_valid,
+                       unsigned* __restrict__ kept_scores,
+                       int* __restrict__ kept_pos,
+                       unsigned* __restrict__ kept_count,
+                       unsigned* __restrict__ threshold,
+                       int* __restrict__ top_out,
+                       const int* position, int first, int slice_start, int slice_len,
+                       bool final) {
+    __shared__ unsigned s_score[index_top];
+    __shared__ int s_pos[index_top];
+    __shared__ unsigned short s_fresh[index_slice_keys];
+    __shared__ unsigned hist[256];
+    __shared__ int warp_a[8], warp_sel[8];
+    __shared__ unsigned s_scalar[2];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row  = int(blockIdx.x);
+    const int t    = first + row;
+    const int count = *position + t + 1;
+    if (count <= index_top) { return; }
+    const unsigned kc = kept_count[row];
+    if (slice_start >= count) {
+        if (!final) { return; }
+        const int* src = kept_pos + std::int64_t(row) * index_top;
+        int* dst = top_out + std::int64_t(row) * index_top;
+        for (int i = tid; i < index_top; i += 256) { dst[i] = src[i]; }
+        return;
+    }
+    const int slots = min(slice_len, count - slice_start);
+    const std::int64_t fresh_row = std::int64_t(row) * index_slice_keys;
+    const unsigned* fs = fresh_scores + fresh_row;
+    unsigned char* fv = fresh_valid + fresh_row;
+    const std::int64_t kept_row = std::int64_t(row) * index_top;
+    for (int i = tid; i < int(kc); i += 256) {
+        s_score[i] = kept_scores[kept_row + i];
+        s_pos[i] = kept_pos[kept_row + i];
+    }
+    const unsigned lower_mask = (1u << lane) - 1U;
+    // Compact the slice's fresh slots once, clearing their valid flags for the next slice. Every
+    // later pass walks only the candidates that actually passed the threshold.
+    int fresh_n = 0;
+    for (int base = 0; base < slots; base += 256) {
+        const int slot = base + tid;
+        const bool valid = slot < slots && fv[slot] != 0;
+        const unsigned mask = __ballot_sync(0xffffffff, valid);
+        if (lane == 0) { warp_sel[warp] = __popc(mask); }
+        __syncthreads();
+        int warp_base = 0, warp_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int count_w = warp_sel[w];
+            if (w < warp) { warp_base += count_w; }
+            warp_total += count_w;
+        }
+        if (valid) {
+            s_fresh[fresh_n + warp_base + __popc(mask & lower_mask)] =
+                static_cast<unsigned short>(slot);
+            fv[slot] = 0;
+        }
+        fresh_n += warp_total;
+        __syncthreads();
+    }
+    if (fresh_n == 0) {
+        if (final) {
+            for (int i = tid; i < index_top; i += 256) {
+                top_out[kept_row + i] = kept_pos[kept_row + i];
+            }
+        }
+        return;
+    }
+    const int total = int(kc) + fresh_n;
+
+    if (total <= index_top) {
+        if (final) {
+            for (int i = tid; i < int(kc); i += 256) {
+                top_out[kept_row + i] = kept_pos[kept_row + i];
+            }
+        }
+        int out_count = int(kc);
+        for (int base = 0; base < fresh_n; base += 256) {
+            const int idx = base + tid;
+            const bool valid = idx < fresh_n;
+            const int slot = valid ? s_fresh[idx] : 0;
+            const int pos = slice_start + slot;
+            const unsigned sc = valid ? fs[slot] : 0U;
+            const unsigned mask = __ballot_sync(0xffffffff, valid);
+            if (lane == 0) { warp_sel[warp] = __popc(mask); }
+            __syncthreads();
+            int warp_base = 0, warp_total = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int count_w = warp_sel[w];
+                if (w < warp) { warp_base += count_w; }
+                warp_total += count_w;
+            }
+            if (valid) {
+                const int out = out_count + warp_base + __popc(mask & lower_mask);
+                kept_scores[kept_row + out] = sc;
+                kept_pos[kept_row + out] = pos;
+                if (final) { top_out[kept_row + out] = pos; }
+            }
+            out_count += warp_total;
+            __syncthreads();
+        }
+        if (tid == 0) { kept_count[row] = unsigned(out_count); }
+        return;
+    }
+
+    // Exact kth largest sortable score over the union of kept and fresh candidates, by radix
+    // bytes high to low; after the last byte `need` is how many entries equal to `cutoff` to keep.
+    unsigned prefix = 0;
+    int need = index_top;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        const unsigned upper_mask = shift == 24 ? 0U : ~((1U << (shift + 8)) - 1U);
+        for (int i = tid; i < int(kc); i += 256) {
+            const unsigned v = s_score[i];
+            if ((v & upper_mask) == prefix) { atomicAdd(&hist[(v >> shift) & 255U], 1U); }
+        }
+        for (int idx = tid; idx < fresh_n; idx += 256) {
+            const unsigned v = fs[s_fresh[idx]];
+            if ((v & upper_mask) == prefix) { atomicAdd(&hist[(v >> shift) & 255U], 1U); }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rank = need, chosen = 0;
+            for (int b = 255; b >= 0; --b) {
+                if (rank <= int(hist[b])) { chosen = b; break; }
+                rank -= int(hist[b]);
+            }
+            s_scalar[0] = prefix | (unsigned(chosen) << shift);
+            s_scalar[1] = unsigned(rank);
+        }
+        __syncthreads();
+        prefix = s_scalar[0];
+        need = int(s_scalar[1]);
+    }
+    const unsigned cutoff = prefix;
+    const int needed_equals = need;
+
+    int out_count = 0, eq_seen = 0;
+    for (int base = 0; base < int(kc); base += 256) {
+        const int idx = base + tid;
+        const bool valid = idx < int(kc);
+        const unsigned sc = valid ? s_score[idx] : 0U;
+        const bool above = valid && sc > cutoff;
+        const bool equal = valid && sc == cutoff;
+        const unsigned eq_mask = __ballot_sync(0xffffffff, equal);
+        const int eq_before = __popc(eq_mask & lower_mask);
+        if (lane == 0) { warp_a[warp] = __popc(eq_mask); }
+        __syncthreads();
+        int eq_base = 0, eq_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int count_w = warp_a[w];
+            if (w < warp) { eq_base += count_w; }
+            eq_total += count_w;
+        }
+        const bool select =
+            above || (equal && (eq_seen + eq_base + eq_before < needed_equals));
+        const unsigned sel_mask = __ballot_sync(0xffffffff, select);
+        const int sel_before = __popc(sel_mask & lower_mask);
+        if (lane == 0) { warp_sel[warp] = __popc(sel_mask); }
+        __syncthreads();
+        int sel_base = 0, sel_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int count_w = warp_sel[w];
+            if (w < warp) { sel_base += count_w; }
+            sel_total += count_w;
+        }
+        if (select) {
+            const int out = out_count + sel_base + sel_before;
+            kept_scores[kept_row + out] = sc;
+            kept_pos[kept_row + out] = s_pos[idx];
+            if (final) { top_out[kept_row + out] = s_pos[idx]; }
+        }
+        out_count += sel_total;
+        eq_seen += eq_total;
+    }
+    for (int base = 0; base < fresh_n; base += 256) {
+        const int idx = base + tid;
+        const bool valid = idx < fresh_n;
+        const int slot = valid ? s_fresh[idx] : 0;
+        const unsigned sc = valid ? fs[slot] : 0U;
+        const bool above = valid && sc > cutoff;
+        const bool equal = valid && sc == cutoff;
+        const unsigned eq_mask = __ballot_sync(0xffffffff, equal);
+        const int eq_before = __popc(eq_mask & lower_mask);
+        if (lane == 0) { warp_a[warp] = __popc(eq_mask); }
+        __syncthreads();
+        int eq_base = 0, eq_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int count_w = warp_a[w];
+            if (w < warp) { eq_base += count_w; }
+            eq_total += count_w;
+        }
+        const bool select =
+            above || (equal && (eq_seen + eq_base + eq_before < needed_equals));
+        const unsigned sel_mask = __ballot_sync(0xffffffff, select);
+        const int sel_before = __popc(sel_mask & lower_mask);
+        if (lane == 0) { warp_sel[warp] = __popc(sel_mask); }
+        __syncthreads();
+        int sel_base = 0, sel_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int count_w = warp_sel[w];
+            if (w < warp) { sel_base += count_w; }
+            sel_total += count_w;
+        }
+        if (valid && select) {
+            const int out = out_count + sel_base + sel_before;
+            const int pos = slice_start + slot;
+            kept_scores[kept_row + out] = sc;
+            kept_pos[kept_row + out] = pos;
+            if (final) { top_out[kept_row + out] = pos; }
+        }
+        out_count += sel_total;
+        eq_seen += eq_total;
+    }
+    if (tid == 0) {
+        kept_count[row] = unsigned(out_count);
+        threshold[row] = cutoff;
+    }
 }
 
 // ---- Attention ----------------------------------------------------------------------------------
@@ -1691,46 +2049,138 @@ void select(Attention a, const int* position, int first, int keys_end, int strid
     select_kernel<Capacity><<<n, 256, kBytes, stream>>>(a, position, first, keys_end, stride);
 }
 
+// The byte offsets of the streaming selection workspace inside `a.scores`: per-token fresh scores
+// and valid flags for one key slice, then each token's kept candidates, count and threshold.
+struct IndexFusedLayout {
+    std::size_t fresh_scores = 0;
+    std::size_t fresh_valid  = 0;
+    std::size_t kept_scores  = 0;
+    std::size_t kept_pos     = 0;
+    std::size_t kept_count   = 0;
+    std::size_t threshold    = 0;
+    std::size_t bytes        = 0;
+};
+
+std::size_t index_align16(std::size_t size) { return (size + 15) / 16 * 16; }
+
+IndexFusedLayout index_fused_layout(int rows) {
+    IndexFusedLayout l;
+    std::size_t at = 0;
+    l.fresh_scores = at;
+    at += std::size_t(rows) * index_slice_keys * sizeof(unsigned);
+    at            = index_align16(at);
+    l.fresh_valid = at;
+    at += std::size_t(rows) * index_slice_keys * sizeof(unsigned char);
+    at            = index_align16(at);
+    l.kept_scores = at;
+    at += std::size_t(rows) * index_top * sizeof(unsigned);
+    l.kept_pos    = at;
+    at += std::size_t(rows) * index_top * sizeof(int);
+    at            = index_align16(at);
+    l.kept_count  = at;
+    at += std::size_t(rows) * sizeof(unsigned);
+    at           = index_align16(at);
+    l.threshold  = at;
+    at += std::size_t(rows) * sizeof(unsigned);
+    l.bytes = index_align16(at);
+    return l;
+}
+
 } // namespace
 
 int index_rows(int context, int n) {
-    constexpr std::int64_t kBytes = std::int64_t(264) << 20;
-    const std::int64_t fit = kBytes / (index_stride(context) * std::int64_t(sizeof(unsigned)));
-    return int(
-        std::min<std::int64_t>(n, std::max<std::int64_t>(128, fit / kIndexTokens * kIndexTokens)));
+    (void)context;
+    return std::max(0, std::min(n, 256));
+}
+
+std::size_t index_workspace_bytes(int context, int rows) {
+    if (rows <= 0) { return 0; }
+    const int legacy_rows = std::min(rows, index_fused_min_tokens);
+    const std::size_t legacy =
+        std::size_t(legacy_rows) * index_stride(context) * sizeof(unsigned);
+    const std::size_t fused =
+        rows > index_fused_min_tokens ? index_fused_layout(rows).bytes : std::size_t(0);
+    return std::max(legacy, fused);
 }
 
 template <class G>
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows,
-                      int n, cudaStream_t stream) {
+                      int n, cudaStream_t stream, bool fused) {
     const int keys   = index_keys(limit);
     const int stride = index_stride(limit);
     const bool f16   = f16_index(a.form);
     const bool hmma  = hmma_index(a.form);
     const bool tiles = tensor_cores() || f16 || hmma;
     const int sms    = int(ops::detail::current_device_multiprocessors(80));
-    for (int first = 0; first < n; first += rows) {
+    const auto layout = index_fused_layout(rows);
+    auto* const base = reinterpret_cast<unsigned char*>(a.scores);
+    auto* const fresh_scores = reinterpret_cast<unsigned*>(base + layout.fresh_scores);
+    auto* const fresh_valid  = base + layout.fresh_valid;
+    auto* const kept_scores  = reinterpret_cast<unsigned*>(base + layout.kept_scores);
+    auto* const kept_pos     = reinterpret_cast<int*>(base + layout.kept_pos);
+    auto* const kept_count   = reinterpret_cast<unsigned*>(base + layout.kept_count);
+    auto* const threshold    = reinterpret_cast<unsigned*>(base + layout.threshold);
+    for (int first = 0; first < n;) {
         const int m = std::min(n - first, rows);
+        if (fused && m > index_fused_min_tokens) {
+            auto* const top_out = a.top + std::size_t(first) * index_top;
+            CUDA_CHECK(cudaMemsetAsync(kept_count, 0, std::size_t(m) * sizeof(unsigned), stream));
+            CUDA_CHECK(cudaMemsetAsync(threshold, 0, std::size_t(m) * sizeof(unsigned), stream));
+            CUDA_CHECK(cudaMemsetAsync(fresh_valid, 0,
+                                       std::size_t(m) * index_slice_keys, stream));
+            for (int slice_start = 0; slice_start < keys; slice_start += index_slice_keys) {
+                const int slice_end = std::min(keys, slice_start + index_slice_keys);
+                const int slice_len = slice_end - slice_start;
+                const IndexSink sink{fresh_scores, fresh_valid, threshold, slice_start,
+                                     slice_end,   index_slice_keys, true};
+                if (tiles) {
+                    const int y           = (m + kIndexTokens - 1) / kIndexTokens;
+                    const int slice_tiles = slice_len / kIndexKeys;
+                    const int x = std::clamp((4 * sms + y - 1) / y, 1, slice_tiles);
+                    const auto kernel = hmma                 ? index_hmma_kernel<G>
+                                        : f16                ? index_f16_kernel<G>
+                                        : a.form != KvForm::Bf16 ? index_tc_kernel<G, true>
+                                                                 : index_tc_kernel<G, false>;
+                    kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys,
+                                                           stride, sink);
+                } else {
+                    const auto kernel =
+                        a.form != KvForm::Bf16 ? index_kernel<G, true> : index_kernel<G, false>;
+                    const int x = std::min(512, (slice_len + 7) / 8);
+                    kernel<<<dim3(x, m), 256, 0, stream>>>(a, cache, position, first, stride,
+                                                           sink);
+                }
+                index_merge_kernel<<<m, 256, 0, stream>>>(
+                    fresh_scores, fresh_valid, kept_scores, kept_pos, kept_count, threshold,
+                    top_out, position, first, slice_start, slice_len, slice_end == keys);
+            }
+            first += m;
+            continue;
+        }
+        const int batch = std::min(m, index_fused_min_tokens);
+        const IndexSink sink{};
         if (tiles) {
-            const int y = (m + kIndexTokens - 1) / kIndexTokens;
+            const int y = (batch + kIndexTokens - 1) / kIndexTokens;
             const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
-            const auto kernel = hmma                     ? index_hmma_kernel<G>
-                                : f16                    ? index_f16_kernel<G>
+            const auto kernel = hmma                 ? index_hmma_kernel<G>
+                                : f16                ? index_f16_kernel<G>
                                 : a.form != KvForm::Bf16 ? index_tc_kernel<G, true>
                                                          : index_tc_kernel<G, false>;
-            kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
+            kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, batch, keys, stride,
+                                                   sink);
         } else {
             const auto kernel =
                 a.form != KvForm::Bf16 ? index_kernel<G, true> : index_kernel<G, false>;
-            kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(a, cache, position,
-                                                                               first, stride);
+            kernel<<<dim3(std::min(512, (limit + 7) / 8), batch), 256, 0, stream>>>(
+                a, cache, position, first, stride, sink);
         }
         const int most = tiles ? keys : 0;
         if (wide_selection()) {
-            select<8192>(a, position, first, most, stride, m, stream);
+            select<8192>(a, position, first, most, stride, batch, stream);
         } else {
-            select<5376>(a, position, first, most, stride, m, stream);
+            select<5376>(a, position, first, most, stride, batch, stream);
         }
+        first += batch;
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1778,7 +2228,7 @@ void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream
 
 #define NINFER_MISTRAL5_ATTENTION(G)                                                              \
     template void select_positions<G>(Attention, const void*, const int*, int, int, int,         \
-                                      cudaStream_t);                                             \
+                                      cudaStream_t, bool);                                       \
     template bool attend_tiles<G>(Attention, const void*, const int*, float*, int, cudaStream_t); \
     template void merge_pieces<G>(Attention, const float*, int, int, cudaStream_t);
 NINFER_MISTRAL5_ATTENTION(Nano)
