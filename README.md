@@ -1,8 +1,8 @@
-# NInfer-all fork
+# Multi-Amped NanoChonk
 
-This is troed's fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). It is a
-C++/CUDA inference engine focused on Mistral 5 Nano and the changes made here. It is not a mirror of
-upstream's README.
+Multi-Amped NanoChonk is troed's fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all).
+It is a C++/CUDA inference engine focused on Mistral 5 Nano and the changes made here. It is not a
+mirror of upstream's README.
 
 [Upstream documentation](https://iamwavecut.github.io/ninfer-all/docs/) ·
 [Mistral 5 Nano guide](docs/mistral5.md#run) · [Full changelog](CHANGELOG)
@@ -45,7 +45,7 @@ MTP has not produced a consistent performance increase because it uses VRAM that
 The separate 2026-12-27 run is not matched to the historical columns: its three-request per-request median
 was 39.52 tok/s versus 40.05 tok/s for the earlier fork run.
 
-## Changes in this fork
+## Changes in Multi-Amped NanoChonk
 
 - **Host-expert placement.** Profile-ordered pinned host placement and exclusive VRAM↔host slots
   with `--expert-fxs`.
