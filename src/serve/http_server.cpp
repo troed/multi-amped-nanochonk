@@ -1204,9 +1204,50 @@ void HttpServer::handle_metrics(const httplib::Request& req, httplib::Response& 
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
         const std::vector<ninfer::GpuReading> gpus = ninfer::read_gpu_telemetry();
-        res.set_content(
-            metrics_.render(model_facts(lease).capacity, load_sample(lease.service()), gpus),
-            "text/plain; version=0.0.4; charset=utf-8");
+        const LoadSample sample              = load_sample(lease.service());
+
+        // Every observable model (loaded or sleeping) gets a model-labelled sample. Copies of one
+        // model share its public id, so their live counters are summed. observe() neither loads
+        // nor wakes a model and takes no use mark, so scraping /metrics cannot change routing.
+        std::map<std::string, ModelActivity> by_model;
+        for (const ModelStatusSnapshot& status : registry_->status()) {
+            auto observed = registry_->observe(status.id);
+            if (!observed) { continue; }
+            GenerationService& service = observed->service();
+            const std::string& name    = observed->model();
+            const ninfer::RuntimeStats stats =
+                &service == &lease.service() ? sample.stats : service.runtime_stats();
+            ModelActivity& activity = by_model[name];
+            activity.model_name     = name;
+            const auto instance =
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&service));
+            activity.instance = activity.instance == 0
+                                    ? instance
+                                    : (activity.instance * 0x9e3779b97f4a7c15ULL) ^ instance;
+            activity.prefill_tokens += stats.computed_prefill_tokens;
+            activity.decode_tokens += stats.committed_decode_tokens;
+            activity.prefill_seconds += stats.prefill_seconds_total;
+            activity.decode_seconds += stats.decode_seconds_total;
+            activity.running_requests += stats.running_requests;
+            activity.waiting_requests += stats.waiting_requests;
+        }
+        if (by_model.find(lease.model()) == by_model.end()) {
+            ModelActivity& activity   = by_model[lease.model()];
+            activity.model_name       = lease.model();
+            activity.instance         = static_cast<std::uint64_t>(
+                reinterpret_cast<std::uintptr_t>(&lease.service()));
+            activity.prefill_tokens   = sample.stats.computed_prefill_tokens;
+            activity.decode_tokens    = sample.stats.committed_decode_tokens;
+            activity.prefill_seconds  = sample.stats.prefill_seconds_total;
+            activity.decode_seconds   = sample.stats.decode_seconds_total;
+            activity.running_requests = sample.stats.running_requests;
+            activity.waiting_requests = sample.stats.waiting_requests;
+        }
+        std::vector<ModelActivity> models;
+        models.reserve(by_model.size());
+        for (auto& entry : by_model) { models.push_back(std::move(entry.second)); }
+        res.set_content(metrics_.render(model_facts(lease).capacity, sample, models, gpus),
+                        "text/plain; version=0.0.4; charset=utf-8");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 

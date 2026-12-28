@@ -12,11 +12,26 @@
 #include "serve/load_report.h"
 
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <span>
 #include <string>
 
 namespace ninfer::serve {
+
+// One served model's live activity for the model-labelled gauges. `instance` identifies the
+// Engine instances behind the model: changing it (a reload or a changed set of copies) resets the
+// recent-rate estimate. Counters are summed across the model's copies.
+struct ModelActivity {
+    std::string model_name;
+    std::uint64_t instance         = 0;
+    std::uint64_t prefill_tokens   = 0;
+    std::uint64_t decode_tokens    = 0;
+    double prefill_seconds         = 0.0;
+    double decode_seconds          = 0.0;
+    std::uint32_t running_requests = 0;
+    std::uint32_t waiting_requests = 0;
+};
 
 class ServeMetrics {
 public:
@@ -29,13 +44,30 @@ public:
     // overload, an invalid or oversized prompt or media.
     void record_rejection();
 
-    // `gpus` are the NVML readings of the process's devices (ninfer::read_gpu_telemetry()); a
-    // field NVML did not read gives no sample.
-    [[nodiscard]] std::string render(const LoadCapacity& capacity, const LoadSample& sample,
-                                     std::span<const ninfer::GpuReading> gpus = {}) const;
+    // `models` are the served models observed at this scrape; `gpus` are the NVML readings of the
+    // process's devices (ninfer::read_gpu_telemetry()); a field NVML did not read gives no sample.
+    // Recent throughput rates are refreshed here from the counters' delta over the active work
+    // since the previous scrape and retained across idle scrapes.
+    [[nodiscard]] std::string render(
+        const LoadCapacity& capacity, const LoadSample& sample,
+        std::span<const ModelActivity> models = {},
+        std::span<const ninfer::GpuReading> gpus = {}) const;
 
 private:
+    struct ModelRateState {
+        std::uint64_t instance         = 0;
+        std::uint64_t prefill_tokens   = 0;
+        std::uint64_t decode_tokens    = 0;
+        double prefill_seconds         = 0.0;
+        double decode_seconds          = 0.0;
+        double prefill_rate            = 0.0;
+        double decode_rate             = 0.0;
+        bool prefill_rate_established  = false;
+        bool decode_rate_established   = false;
+    };
+
     mutable std::mutex mutex_;
+    mutable std::map<std::string, ModelRateState> model_rates_;
     std::uint64_t requests_total_                = 0;
     std::uint64_t requests_failed_total_         = 0;
     std::uint64_t requests_rejected_total_       = 0;

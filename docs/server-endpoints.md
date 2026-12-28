@@ -404,6 +404,10 @@ they advance during a long request rather than at its completion, and their rati
 | `llamacpp:kv_cache_tokens` | gauge | tokens held in the device KV cache, a retained conversation's included |
 | `llamacpp:requests_processing` | gauge | requests holding an execution lane |
 | `llamacpp:requests_deferred` | gauge | requests waiting for admission |
+| `ninfer:model_prefill_tokens_per_second{model_name}` | gauge | recent prefill throughput of a served model (tokens/s), an EWMA over active prefill execution, retained across idle scrapes |
+| `ninfer:model_decode_tokens_per_second{model_name}` | gauge | recent decode throughput of a served model (tokens/s), an EWMA over active decode execution, retained across idle scrapes |
+| `ninfer:model_requests_running{model_name}` | gauge | requests currently holding an execution lane for a served model, including all its copies |
+| `ninfer:model_requests_waiting{model_name}` | gauge | requests waiting for admission for a served model, including all its copies |
 | `ninfer:requests_total` | counter | requests completed with an outcome |
 | `ninfer:requests_failed_total` | counter | accepted requests that ended in an error |
 | `ninfer:requests_rejected_total` | counter | generation requests rejected during preparation, one per `request_rejected` request-log event: overload, invalid or oversized prompt or media. Unparseable and oversized (413) HTTP bodies are not counted; failures after acceptance, including a queue timeout after submission, count in `requests_failed_total` |
@@ -443,6 +447,17 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:gpu_temperature_celsius{device}` | gauge | GPU die temperature |
 | `ninfer:gpu_power_watts{device}`, `ninfer:gpu_power_limit_watts{device}` | gauge | board power draw and the enforced power limit |
 | `ninfer:gpu_sm_clock_mhz{device}`, `ninfer:gpu_memory_clock_mhz{device}` | gauge | SM and memory clocks |
+
+The `ninfer:model_*` series carry one sample per observable served model (loaded or sleeping; a
+model with `--copies` is one sample whose counters are summed across its copies). `model_name` is
+the model's public id, the same id `/v1/models` reports, and its label value is Prometheus-escaped.
+The throughput gauges are refreshed at each scrape from the change in the model's active execution
+counters since the previous scrape, smoothed as an EWMA over those active-work intervals; a scrape
+during idle leaves the last meaningful rate in place rather than decaying it. They are zero before
+the model has run any work. Reloading a model or changing its set of copies resets the estimate to
+the new Engine's counters. The running and waiting gauges are the model's live queue depths (the
+values `/stats` reports, summed over copies when there are several). Scraping `/metrics` neither
+loads nor wakes a model. The `llamacpp:` series stay unchanged and unlabelled.
 
 The `ninfer:gpu_` series are read from NVML at each request to `/metrics`, for every CUDA device the
 process sees (`device` is its CUDA ordinal, matched to NVML by PCI bus id). A value NVML does not

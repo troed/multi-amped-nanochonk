@@ -3,8 +3,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace ninfer::serve {
 namespace {
@@ -38,6 +41,23 @@ void append_value(std::string& out, const char* name, const std::string& labels,
     char text[40];
     std::snprintf(text, sizeof(text), "%.17g", std::isfinite(value) ? value : 0.0);
     out.append(name).append("{").append(labels).append("} ").append(text).append("\n");
+}
+
+std::string escape_label_value(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (const char c : value) {
+        if (c == '\\') {
+            out += "\\\\";
+        } else if (c == '"') {
+            out += "\\\"";
+        } else if (c == '\n') {
+            out += "\\n";
+        } else {
+            out += c;
+        }
+    }
+    return out;
 }
 
 // Each GPU family's samples, one per device that NVML read the field of; a family no device has
@@ -187,6 +207,7 @@ void ServeMetrics::record_rejection() {
 }
 
 std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample& sample,
+                                 std::span<const ModelActivity> models,
                                  std::span<const ninfer::GpuReading> gpus) const {
     const ninfer::RuntimeStats& stats = sample.stats;
     // An Engine without KV pages counts its device KV in tokens.
@@ -204,6 +225,66 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
     const auto predicted_tokens = static_cast<double>(stats.committed_decode_tokens);
 
     const std::lock_guard lock(mutex_);
+
+    // Refresh each served model's recent active-work rate. The estimate is an EWMA of the
+    // rates of active-work intervals since the previous scrape; an interval with no active time
+    // leaves it untouched, so idling never pulls it to zero. Replacing the Engine instance resets
+    // the baseline to that instance's counters.
+    std::map<std::string, ModelActivity> observed;
+    for (const ModelActivity& model : models) { observed[model.model_name] = model; }
+    std::map<std::string, ModelRateState> next_rates;
+    std::map<std::string, std::pair<double, double>> rates;
+    for (const auto& [name, model] : observed) {
+        ModelRateState state;
+        const auto previous = model_rates_.find(name);
+        if (previous != model_rates_.end() &&
+            previous->second.instance == model.instance &&
+            model.prefill_tokens >= previous->second.prefill_tokens &&
+            model.decode_tokens >= previous->second.decode_tokens &&
+            model.prefill_seconds >= previous->second.prefill_seconds &&
+            model.decode_seconds >= previous->second.decode_seconds) {
+            state = previous->second;
+            const double prefill_delta = model.prefill_seconds - state.prefill_seconds;
+            const double decode_delta  = model.decode_seconds - state.decode_seconds;
+            if (prefill_delta > 0.0 && model.prefill_tokens > state.prefill_tokens) {
+                const double interval =
+                    static_cast<double>(model.prefill_tokens - state.prefill_tokens) /
+                    prefill_delta;
+                state.prefill_rate =
+                    state.prefill_rate_established
+                        ? 0.5 * state.prefill_rate + 0.5 * interval
+                        : interval;
+                state.prefill_rate_established = true;
+            }
+            if (decode_delta > 0.0 && model.decode_tokens > state.decode_tokens) {
+                const double interval =
+                    static_cast<double>(model.decode_tokens - state.decode_tokens) / decode_delta;
+                state.decode_rate =
+                    state.decode_rate_established
+                        ? 0.5 * state.decode_rate + 0.5 * interval
+                        : interval;
+                state.decode_rate_established = true;
+            }
+        } else {
+            state.instance = model.instance;
+            if (model.prefill_seconds > 0.0 && model.prefill_tokens > 0) {
+                state.prefill_rate = model.prefill_tokens / model.prefill_seconds;
+                state.prefill_rate_established = true;
+            }
+            if (model.decode_seconds > 0.0 && model.decode_tokens > 0) {
+                state.decode_rate = model.decode_tokens / model.decode_seconds;
+                state.decode_rate_established = true;
+            }
+        }
+        state.prefill_tokens = model.prefill_tokens;
+        state.decode_tokens = model.decode_tokens;
+        state.prefill_seconds = model.prefill_seconds;
+        state.decode_seconds = model.decode_seconds;
+        rates[name]          = {state.prefill_rate, state.decode_rate};
+        next_rates[name]     = state;
+    }
+    model_rates_ = std::move(next_rates);
+
     std::string out;
     out.reserve(4096);
     append(out, "llamacpp:prompt_tokens_total", "counter",
@@ -319,6 +400,38 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
            "Parked requests waiting in the queue to resume.",
            static_cast<double>(stats.parked_requests));
     append_context_cache(out, stats, paged, kv_tokens);
+    if (!observed.empty()) {
+        const char* prefill = "ninfer:model_prefill_tokens_per_second";
+        append_family(out, prefill, "gauge",
+                      "Recent prefill throughput of a served model in tokens/s; retained while "
+                      "idle.");
+        for (const auto& [name, model] : observed) {
+            append_value(out, prefill, "model_name=\"" + escape_label_value(name) + "\"",
+                         rates.at(name).first);
+        }
+        const char* decode = "ninfer:model_decode_tokens_per_second";
+        append_family(out, decode, "gauge",
+                      "Recent decode throughput of a served model in tokens/s; retained while "
+                      "idle.");
+        for (const auto& [name, model] : observed) {
+            append_value(out, decode, "model_name=\"" + escape_label_value(name) + "\"",
+                         rates.at(name).second);
+        }
+        const char* running = "ninfer:model_requests_running";
+        append_family(out, running, "gauge",
+                      "Requests currently holding an execution lane for a served model.");
+        for (const auto& [name, model] : observed) {
+            append_sample(out, running, "model_name=\"" + escape_label_value(name) + "\"",
+                          model.running_requests);
+        }
+        const char* waiting = "ninfer:model_requests_waiting";
+        append_family(out, waiting, "gauge",
+                      "Requests waiting for admission for a served model.");
+        for (const auto& [name, model] : observed) {
+            append_sample(out, waiting, "model_name=\"" + escape_label_value(name) + "\"",
+                          model.waiting_requests);
+        }
+    }
     append_gpus(out, gpus);
     return out;
 }

@@ -1,7 +1,9 @@
 #include "serve/serve_metrics.h"
 
+#include <cstdint>
 #include <iostream>
 #include <map>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -76,7 +78,16 @@ int main() {
     metrics.record_rejection();
     metrics.record_rejection();
 
-    const std::string body = metrics.render(capacity, sample);
+    const std::vector<ModelActivity> models = {
+        ModelActivity{.model_name       = "Mistral-5-Nano",
+                      .instance         = 1,
+                      .prefill_tokens   = 9000,
+                      .decode_tokens    = 80,
+                      .prefill_seconds  = 3.0,
+                      .decode_seconds   = 4.0,
+                      .running_requests = 3,
+                      .waiting_requests = 2}};
+    const std::string body = metrics.render(capacity, sample, models);
     const auto values      = samples(body);
     failures += check(body.find("# TYPE llamacpp:prompt_tokens_total counter") != std::string::npos &&
                           body.find("# TYPE llamacpp:requests_processing gauge") !=
@@ -100,6 +111,20 @@ int main() {
                           values.at("llamacpp:requests_deferred") == 2.0 &&
                           values.at("ninfer:requests_admitted") == 5.0,
                       "request gauges follow the Engine snapshot and ingress");
+    failures += check(
+        values.at("ninfer:model_prefill_tokens_per_second{model_name=\"Mistral-5-Nano\"}") ==
+                3000.0 &&
+            values.at("ninfer:model_decode_tokens_per_second{model_name=\"Mistral-5-Nano\"}") ==
+                20.0 &&
+            values.at("ninfer:model_requests_running{model_name=\"Mistral-5-Nano\"}") == 3.0 &&
+            values.at("ninfer:model_requests_waiting{model_name=\"Mistral-5-Nano\"}") == 2.0,
+        "model-labelled activity gauges use the served model id and live work");
+    failures += check(
+        body.find("# TYPE ninfer:model_prefill_tokens_per_second gauge") != std::string::npos &&
+            body.find("# TYPE ninfer:model_decode_tokens_per_second gauge") != std::string::npos &&
+            body.find("# TYPE ninfer:model_requests_running gauge") != std::string::npos &&
+            body.find("# TYPE ninfer:model_requests_waiting gauge") != std::string::npos,
+        "model activity families carry their Prometheus type");
     failures += check(values.at("ninfer:requests_total") == 2.0 &&
                           values.at("ninfer:requests_failed_total") == 1.0 &&
                           values.at("ninfer:requests_rejected_total") == 2.0,
@@ -151,7 +176,7 @@ int main() {
     gpus[0].memory_clock_mhz           = 9751;
     gpus[1].device                     = 3;
     gpus[1].utilization_percent        = 4;
-    const std::string gpu_body = metrics.render(capacity, sample, gpus);
+    const std::string gpu_body = metrics.render(capacity, sample, models, gpus);
     const auto gpu_values      = samples(gpu_body);
     const auto gpu             = [&](const char* series) { return gpu_values.at(series); };
     failures += check(gpu("ninfer:gpu_utilization_percent{device=\"0\"}") == 97.0 &&
@@ -175,7 +200,7 @@ int main() {
     LoadSample unpaged         = sample;
     unpaged.stats.device_main_kv_occupied_pages = 0;
     unpaged.stats.device_kv_occupied_tokens     = 65536;
-    const auto own = samples(metrics.render(pageless, unpaged));
+    const auto own = samples(metrics.render(pageless, unpaged, models));
     failures += check(own.at("llamacpp:kv_cache_tokens") == 65536.0 &&
                           own.at("llamacpp:kv_cache_usage_ratio") == 0.5 &&
                           own.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 65536.0 &&
@@ -186,11 +211,66 @@ int main() {
     failures += check(values.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 32768.0,
                       "a paged Engine's KV tokens follow its pages");
 
+    // Recent rates are active-work EWMA, not lifetime averages: a new burst moves the estimate while
+    // an idle scrape keeps the last meaningful rate; replacing the Engine instance resets it.
+    const auto activity = [&](std::uint64_t instance, std::uint64_t pt, double ps,
+                              std::uint64_t dt, double ds, std::uint32_t running,
+                              std::uint32_t waiting) {
+        return ModelActivity{.model_name       = "model-b",
+                             .instance         = instance,
+                             .prefill_tokens   = pt,
+                             .decode_tokens    = dt,
+                             .prefill_seconds  = ps,
+                             .decode_seconds   = ds,
+                             .running_requests = running,
+                             .waiting_requests = waiting};
+    };
+    ServeMetrics recent;
+    const auto sample_recent = [&](const ModelActivity& current) {
+        return samples(recent.render(LoadCapacity{}, LoadSample{}, std::span(&current, 1)));
+    };
+    const std::string prefix = "ninfer:model_";
+    const auto prefill_rate  = [&](const auto& map) {
+        return map.at(prefix + "prefill_tokens_per_second{model_name=\"model-b\"}");
+    };
+    const auto decode_rate = [&](const auto& map) {
+        return map.at(prefix + "decode_tokens_per_second{model_name=\"model-b\"}");
+    };
+    auto before = sample_recent(activity(7, 0, 0.0, 0, 0.0, 0, 0));
+    failures += check(prefill_rate(before) == 0.0 && decode_rate(before) == 0.0,
+                      "a model with no work reports zero rates");
+    auto active = sample_recent(activity(7, 2000, 1.0, 40, 0.5, 2, 1));
+    failures += check(prefill_rate(active) == 2000.0 && decode_rate(active) == 80.0,
+                      "the first active interval establishes the model rate");
+    auto idle = sample_recent(activity(7, 2000, 1.0, 40, 0.5, 0, 0));
+    failures += check(prefill_rate(idle) == 2000.0 && decode_rate(idle) == 80.0 &&
+                          idle.at(prefix + "requests_running{model_name=\"model-b\"}") == 0.0 &&
+                          idle.at(prefix + "requests_waiting{model_name=\"model-b\"}") == 0.0,
+                      "an idle scrape retains the last active rate and live queue gauges");
+    auto burst = sample_recent(activity(7, 3000, 11.0, 50, 1.5, 1, 3));
+    failures += check(prefill_rate(burst) > 273.0 && prefill_rate(burst) < 2000.0 &&
+                          decode_rate(burst) > 26.7 && decode_rate(burst) < 80.0 &&
+                          burst.at(prefix + "requests_running{model_name=\"model-b\"}") == 1.0 &&
+                          burst.at(prefix + "requests_waiting{model_name=\"model-b\"}") == 3.0,
+                      "a later burst moves rates toward recent work rather than the lifetime average");
+    auto reloaded = sample_recent(activity(8, 500, 1.0, 10, 0.25, 1, 0));
+    failures += check(prefill_rate(reloaded) == 500.0 && decode_rate(reloaded) == 40.0,
+                      "replacing the Engine resets rates to its own cumulative work");
+
+    const ModelActivity escaped{.model_name = "a\"b\\c", .instance = 1};
+    const auto escaped_values =
+        samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}, std::span(&escaped, 1)));
+    failures += check(
+        escaped_values.at("ninfer:model_requests_running{model_name=\"a\\\"b\\\\c\"}") == 0.0,
+        "model_name label values are escaped");
+
     const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}));
     failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&
                           empty.at("llamacpp:prompt_tokens_seconds") == 0.0 &&
                           empty.at("llamacpp:kv_cache_usage_ratio") == 0.0 &&
-                          empty.at("ninfer:requests_total") == 0.0,
+                          empty.at("ninfer:requests_total") == 0.0 &&
+                          ServeMetrics{}.render(LoadCapacity{}, LoadSample{}).find("ninfer:model_") ==
+                              std::string::npos,
                       "an idle server reports zero rather than a division by zero");
     if (failures != 0) { return 1; }
     std::cout << "serve metrics render llama.cpp-compatible Prometheus series\n";
