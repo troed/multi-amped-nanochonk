@@ -8,8 +8,12 @@ Divide the work inside each layer by heads, rows or experts.
 
 `--devices A,B,... --tensor-parallel` divides every layer of a Qwen3.5-core model over the devices
 instead of dealing layers out. It targets decode: each card reads only its share of the weights for
-every token. Qwen3.8-Flash-Next divides its layers too ([tensor parallelism of
-Qwen3.8-Flash-Next](#tensor-parallelism-of-qwen38-flash-next)); Gemma 4, Flint,
+every token. Qwen3.8-Flash-Next and Muse Glimmer divide their layers too ([tensor parallelism of
+Qwen3.8-Flash-Next](#tensor-parallelism-of-qwen38-flash-next), [tensor parallelism of Muse
+Glimmer](#tensor-parallelism-of-muse-glimmer)); Mistral 5 Nano (and Flash, which shares its path;
+its real artifact and performance are unverified) divides its dense target layers, target output
+head rows and routed experts, and with the stored Q4_0 copy its proposal-head rows ([tensor
+parallelism of Mistral 5](#tensor-parallelism-of-mistral-5)); Gemma 4, Flint,
 DeepSeek-V4.1-Flash and Inkling 2 divide only their routed experts ([expert parallelism of the
 other MoE families](#expert-parallelism-of-the-other-moe-families)).
 
@@ -697,20 +701,65 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
   partials in rank order, so the result differs from one device's sum in the last bits and the
   greedy text can differ from one card's. One device keeps its own path, bit for bit as before.
 
+### Tensor parallelism of Mistral 5
+
+Under `--tensor-parallel` on two or more devices, Mistral 5 Nano (and Flash, which shares the
+templated loader and executor; its real artifact and performance are unverified) divides its dense
+target layers over the ranks as well as its routed experts. For calls of up to 64 tokens, the
+ranks divide a contiguous range of GDN key heads with their value heads, projections,
+convolutions and recurrent states; a contiguous range of attention query heads with their query
+projection rows and the matching input columns of the output projection (the key, value and
+indexer weights are replicated); and a range of the shared and dense MLP rows with the matching
+input columns of down, in proportion to `--tensor-split` and ending on the stored objects'
+selection units. The target output head divides into row ranges by the same shares
+(`Model::head_shares`); the router, the MTP
+block's dense attention and FFN, and Vision stay on rank 0, rank 0 keeps the MTP attention cache,
+and every rank keeps the target attention cache rows its query heads read. Wider calls run whole
+on rank 0, which keeps whole target-layer and target-head weights for them. Each rank's
+dense-weight accounting counts its selected proposal-head piece when the stored Q4_0 head is used,
+and the startup log reports the per-rank dense weights.
+
+When the stored Q4_0 proposal head is used, it divides in the same row shares as the target output
+head: a dense tensor-parallel load selects one contiguous row range of `proposal/head` per rank
+into `Model::Drafter::head_shares` and leaves the whole `Model::Drafter::head` unset. Each draft step
+brackets its work with `dense_prologue()` and `dense_epilogue()`, rank 0 broadcasts the post-block
+BF16 hidden state to every peer over the dense down link, each rank projects its own Q4_0 rows
+through `ops::linear` at `T=1` on the `AllowA8` vector route into its reused head-part buffer, peers
+return their BF16 rows to rank 0 over the dense up link, and rank 0 copies every rank's contiguous
+range into its `head_begin` offset of the full-vocabulary BF16 logits before `argmax_logprobs`. The
+draft step adds no host synchronization; its transfers use the same capture-safe stage links and
+prologue/epilogue as a dense target call, so eager and captured draft graphs run the same path.
+Each peer's linear workspace for its head rows and its BF16 hidden-state receive buffer are
+accounted in its peer workspace; rank 0's head and argmax workspace remains in `drafter_bytes`.
+
+A single-device or non-dense multi-device load keeps the whole stored proposal head on rank 0; an
+artifact without the proposal head and `--full-draft-head` draft through the target head. A divided
+draft head used without dense tensor parallelism is refused. This is the divided-head pattern that
+Qwen3.5-core models and Qwen3.8-Flash-Next already use for their output and proposal heads
+([divided heads](#tensor-parallelism)): each rank holds a row range, projects it on the shared
+state, and sends its logits to rank 0. Mistral 5 ties its proposal-head range to the target head's
+`head_begin..head_end` shares and uses its own executor's dense stage links and prologue/epilogue
+rather than the Qwen stage runtime.
+
 ### Expert parallelism of the other MoE families
 
-Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano and Inkling 2 keep every layer on rank 0 and divide only the
+Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 keep every layer on rank 0 and divide only the
 routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
 `--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
 `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint, Inkling 2 and Mistral 5 Nano with device experts) each block's experts
 ranked by a routing profile's counts (`--expert-profile`, then embedded v4 counts, then the family's built-in profile; the
 lower id first on a tie) are dealt in rank order, so rank 0 holds the block's most routed
 (`models::place_experts`); the startup line then gives each rank's count and its share of the
-profile's routes. Rank 0 runs attention, the
+profile's routes. For these four families, rank 0 runs attention, the
 router, the shared expert, the head, the drafters and Vision, as one device does (Inkling 2 also
 its depth mixes and controllers; it has no shared expert, and its pairs' expert scales travel with
 the weights). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
 DSpark rounds draft there by default ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
+
+Mistral 5 Nano divides its routed experts the same way; under dense tensor parallelism its dense
+target layers, target output head rows and, when the stored Q4_0 copy is used, proposal-head rows
+also divide ([tensor parallelism of Mistral 5](#tensor-parallelism-of-mistral-5)). Its router, the
+MTP block's dense attention, FFN and cache, and Vision stay on rank 0.
 
 - **A MoE call** (`ExpertParallelExchange`, `core/expert_parallel.h`). Rank 0 routes the call, then
   sends what the experts read (the q8_1 activation of a call of up to eight tokens, or the BF16 rows

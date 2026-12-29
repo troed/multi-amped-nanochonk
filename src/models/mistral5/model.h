@@ -1,5 +1,6 @@
 #pragma once
 
+#include "artifact/selection.h"
 #include "core/weight.h"
 #include "models/mistral5/embedding.h"
 #include "models/mistral5/shares.h"
@@ -58,9 +59,11 @@ struct Model {
         Layer layer;
         Weight norm_e{}, norm_h{}, norm{};
         Matrix linear{};
-        // The artifact's draft head (proposal/head, every vocabulary row); without it the drafts
-        // take the target's head.
+        // The artifact's draft head (proposal/head, every vocabulary row) on non-dense loads;
+        // without it the drafts take the target's head. Dense tensor-parallel loads select one
+        // row piece per rank into `head_shares` and leave `head` unset.
         std::optional<ninfer::Weight> head;
+        std::vector<ninfer::Weight> head_shares;
     };
 
     std::optional<Drafter> mtp;
@@ -118,12 +121,20 @@ bool is_mistral5(const artifact::Reader& reader);
 // ends (multiples of 256) and output-head row ends, each also on its stored objects' selection
 // units. Throws artifact::ArtifactError naming a parameter whose stored object cannot be cut.
 ShareCandidates dense_share_candidates(const artifact::Reader& reader);
+// The stored proposal/head's row selections for each rank, following the target head shares.
+// Requires one proposal/head binding part at the start of its object covering rows * columns,
+// geometry {rows, columns}, and every share's head-row range selectable. Throws
+// artifact::ArtifactError naming proposal/head and --full-draft-head on failure.
+[[nodiscard]] std::vector<artifact::ObjectSelection> draft_head_selections(
+    const artifact::Reader& reader, std::span<const TensorShare> shares,
+    std::uint64_t rows, std::uint64_t columns);
 // True when every device shares device 0's GPU model and compute capability (also true for one
 // device); on mismatch writes a description to `why`.
 bool dense_parallel_devices_compatible(const DeviceContext& device, std::string* why = nullptr);
 // Device-resident materialized bytes of non-expert weights on each rank for the given shares
 // under the same optional component flags as load: rank 0's whole target layers and head, plus
-// the MTP block, draft head and vision tower when those flags enable them (streamed vision block
+// the MTP block, the selected proposal/head row pieces (one per rank following the head shares)
+// and the vision tower when those flags enable them (streamed vision block
 // matrices and an off-device embedding, host-mapped or file-backed, stay off the device and are
 // excluded), beside every rank's replicated weights and divided pieces. Routed expert banks are
 // excluded.

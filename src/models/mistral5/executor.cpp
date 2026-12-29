@@ -232,6 +232,8 @@ struct Core {
         std::unique_ptr<Blas> blas;
         DeviceBuffer handle_workspace, words, products32;
         DeviceBuffer head_stage;
+        // The split draft head's hidden-state input, sent from rank 0 once per draft step.
+        DeviceBuffer draft_input;
         // Beside an elastic expert cache the three hold kept_tokens' pairs, enough for decoding and
         // verification; a wider prompt call borrows them for its chunk from this device's own
         // cache (lend_peers(), give_back_peers()), `lent` while it runs.
@@ -337,6 +339,9 @@ struct Core {
         }
     };
     std::unique_ptr<Window> window;
+    // Per-peer storage attached to `head_space` for the split draft head; declared before it so
+    // the arena is destroyed before the storage it borrows.
+    std::vector<DeviceBuffer> head_peer_storage;
     std::unique_ptr<WorkspaceArena> head_space;
     // A prompt step (prompt_step()): one chunk, or a span of up to kSpanChunks of them that run
     // layer by layer: with host or disk experts, so that a layer's missing experts cross the bus
@@ -823,18 +828,47 @@ struct Core {
             draft_probs = DeviceBuffer(options.mtp_tokens * sizeof(float));
             draft_state = DeviceBuffer(hidden * sizeof(B));
             auto bytes  = ops::argmax_logprobs_workspace_bytes(vocab, 1);
+            const bool split_head = replicated() && !m.mtp->head_shares.empty();
             if (const auto& head = m.mtp->head) {
                 bytes = std::max(
                     bytes, ops::linear_workspace_capacity_bytes(head->qtype, vocab, hidden,
                                                                 ops::LinearPolicy::AllowA8, 1, 1));
             }
+            if (split_head) {
+                const auto& head = m.mtp->head_shares.front();
+                bytes = std::max(bytes, ops::linear_workspace_capacity_bytes(
+                                            head.qtype, local_head_rows(0), hidden,
+                                            ops::LinearPolicy::AllowA8, 1, 1));
+            }
             head_space = std::make_unique<WorkspaceArena>(bytes);
-            drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
+            if (options.mtp_tokens > 0) {
+                drafted = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
+            }
             if (model.file_embedding) {
                 draft_token       = std::make_unique<PinnedHostBuffer>(sizeof(std::int32_t));
                 draft_token_ready = std::make_unique<Mark>();
             }
+            if (split_head) {
+                // Each peer projects its own draft-head rows with its own linear workspace and
+                // receives rank 0's hidden state at each draft step.
+                head_peer_storage.resize(device.size());
+                for (std::size_t r = 1; r < device.size(); ++r) {
+                    if (r < m.mtp->head_shares.size()) {
+                        const auto& head = m.mtp->head_shares[r];
+                        const std::size_t capacity = std::max<std::size_t>(
+                            ops::linear_workspace_capacity_bytes(
+                                head.qtype, local_head_rows(r), hidden,
+                                ops::LinearPolicy::AllowA8, 1, 1),
+                            256);
+                        reserve_at(r, head_peer_storage[r], capacity);
+                        head_space->attach_rank_storage(
+                            {head_peer_storage[r].p, head_peer_storage[r].bytes});
+                    }
+                    reserve_at(r, peers[r].draft_input, std::size_t(hidden) * sizeof(B));
+                }
+            }
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes +
+                                   (drafted ? drafted->size() : 0) +
                                    (draft_token ? draft_token->size() : 0);
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
@@ -1240,6 +1274,8 @@ struct Core {
             peer.handle_workspace = {};
             peer.words           = {};
             peer.products32      = {};
+            peer.draft_input     = {};
+            if (r < head_peer_storage.size()) { head_peer_storage[r] = {}; }
             if (r < peer_dense_join.size()) { peer_dense_join[r].reset(); }
             if (r < peer_expert_join.size()) { peer_expert_join[r].reset(); }
             if (r < peer_product_join.size()) {
@@ -2801,6 +2837,15 @@ struct Core {
     void draft_step(Sequence& seq, int j, int limit) {
         const auto& d   = *model.mtp;
         const auto& l   = d.layer;
+        const bool split = replicated() && !d.head_shares.empty();
+        if (split) {
+            if (d.head_shares.size() != rank_count()) {
+                throw std::logic_error(
+                    "Mistral 5: divided draft head shares do not match the dense tensor-parallel "
+                    "ranks");
+            }
+            dense_prologue();
+        }
         B* x            = static_cast<B*>(scratch.p);
         B* y            = x + hidden;
         B* routed       = y + hidden;
@@ -2849,10 +2894,44 @@ struct Core {
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, 1, stream);
         Tensor head(logits.p, DType::BF16, {vocab, 1});
-        if (d.head) {
+        if (split) {
+            // Rank 0 broadcasts the hidden state; every rank projects its own draft-head rows and
+            // rank 0 gathers the contiguous BF16 vocabulary slices before argmax.
+            for (std::size_t r = 1; r < rank_count(); ++r) {
+                rank0_to_peer(r, state, peers[r].draft_input.p, std::size_t(hidden) * sizeof(B));
+            }
+            for (std::size_t r = 0; r < rank_count(); ++r) {
+                RankBinding bind(device, r);
+                ScopedArenaRank active(*head_space, r);
+                auto scope = head_space->scope();
+                B* input   = r == 0 ? state : static_cast<B*>(peers[r].draft_input.p);
+                Tensor x(input, DType::BF16, {hidden, 1});
+                Tensor out(dense_ranks[r].head_part.p, DType::BF16,
+                           {int(local_head_rows(r)), 1});
+                ops::linear(x, d.head_shares.at(r), out, ops::LinearPolicy::AllowA8, *head_space,
+                            rank_stream(r));
+            }
+            for (std::size_t r = 1; r < rank_count(); ++r) {
+                peer_to_rank0(r, dense_ranks[r].head_part.p, peers[r].head_stage.p,
+                              local_head_rows(r) * sizeof(B));
+            }
+            {
+                RankBinding bind(device, 0);
+                for (std::size_t r = 0; r < rank_count(); ++r) {
+                    const void* src = r == 0 ? dense_ranks[0].head_part.p : peers[r].head_stage.p;
+                    void* dst       = static_cast<B*>(logits.p) + model.shares.at(r).head_begin;
+                    CUDA_CHECK(cudaMemcpyAsync(dst, src, local_head_rows(r) * sizeof(B),
+                                               cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+            dense_epilogue();
+        } else if (d.head) {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
+        } else if (!d.head_shares.empty()) {
+            throw std::logic_error(
+                "Mistral 5: a divided draft head needs dense tensor parallelism");
         } else {
             linear(model.head, state, logits.p, vocab, hidden, 1);
         }
@@ -2867,6 +2946,15 @@ struct Core {
     // before it is); the drafts after are 0 with probability 0.
     void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence,
                  float floor, bool joint) {
+        if (!drafted || options.mtp_tokens == 0) {
+            throw std::logic_error("Mistral 5: drafting needs mtp_tokens greater than zero");
+        }
+        if (!model.mtp) {
+            throw std::logic_error("Mistral 5: drafting needs the MTP block");
+        }
+        if (steps < 1 || std::uint32_t(steps) > options.mtp_tokens) {
+            throw std::invalid_argument("Mistral 5: draft steps must be 1 to mtp_tokens");
+        }
         auto& seq = sequences.at(slot);
         back(seq, seq.position + std::uint32_t(steps));
         std::array<int, kSpanChunks> at{};

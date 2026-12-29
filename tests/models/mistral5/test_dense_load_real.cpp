@@ -3,11 +3,13 @@
 //   NINFER_MISTRAL5_ARTIFACT        a .ninfer of the family
 //   NINFER_MISTRAL5_DENSE_DEVICES   comma-separated device ids (default 0,1)
 //   NINFER_MISTRAL5_EXPERTS         device, host or disk places the routed experts (default disk)
+#include "artifact/selection.h"
 #include "core/device.h"
 #include "models/mistral5/model.h"
 #include "models/mistral5/shares.h"
 #include "models/mistral5/weights.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -85,7 +87,7 @@ int main() {
         return 1;
     }
     const artifact::Reader reader(artifact_path);
-    const std::vector<double> split{1.0, 1.0};
+    std::vector<double> split(ids.size(), 1.0);
     const auto binding_group_bytes = [&](auto&& predicate) {
         std::uint64_t total = 0;
         std::set<std::size_t> seen;
@@ -99,6 +101,112 @@ int main() {
         }
         return total;
     };
+    const std::uint64_t proposal_bytes = binding_group_bytes([](const std::string& name) {
+        return name == "proposal/head";
+    });
+
+    // Dense load with the stored draft head divides proposal/head by the target head shares; the
+    // whole draft head stays unset and each rank's selected rows are counted and materialized.
+    if (proposal_bytes > 0) {
+        DeviceContext device(ids);
+        device.bind_to_current_thread();
+        auto model = mistral5::load(reader, artifact_path, place, {}, /*mtp*/true,
+                                    /*draft_head*/true, /*vision*/false, /*stream_vision*/false,
+                                    EmbeddingResidency::Device, device, nullptr, {}, {},
+                                    std::span<const double>(split));
+        check(model != nullptr, "dense draft-head model loads");
+        if (model) {
+            check(model->mtp.has_value(), "dense draft-head load keeps the MTP block");
+            if (model->mtp) {
+                check(!model->mtp->head.has_value(),
+                      "dense draft-head load leaves the whole draft head unset");
+                check(model->mtp->head_shares.size() == model->shares.size(),
+                      "dense draft-head load has one head piece per rank");
+                const auto& bindings = reader.directory().bindings;
+                const auto found     = bindings.find("proposal/head");
+                check(found != bindings.end() && found->second.parts.size() == 1,
+                      "proposal/head is one binding part");
+                if (found != bindings.end() && found->second.parts.size() == 1) {
+                    const auto object    = found->second.parts.front().object;
+                    const auto& geometry = reader.geometry(object);
+                    const std::span<const mistral5::TensorShare> share_span(model->shares);
+                    const auto selections = mistral5::draft_head_selections(
+                        reader, share_span, mistral5::vocab,
+                        std::uint64_t(model->hidden()));
+                    check(selections.size() == model->shares.size(),
+                          "draft_head_selections returns one selection per share");
+                    const int hidden = model->hidden();
+                    std::set<const void*> qdata;
+                    std::uint64_t covered_rows   = 0;
+                    std::uint64_t selected_total = 0;
+                    std::vector<std::uint64_t> selected_bytes(model->shares.size(), 0);
+                    for (std::size_t r = 0; r < model->shares.size(); ++r) {
+                        const auto& share = model->shares[r];
+                        const std::int64_t rows = share.head_end - share.head_begin;
+                        const auto& piece = model->mtp->head_shares[r];
+                        const std::string where =
+                            "draft head piece rank " + std::to_string(r);
+                        check(piece.qdata != nullptr, where + " has rows");
+                        check(piece.n == rows, where + " n matches its head share");
+                        check(piece.k == hidden, where + " k matches hidden");
+                        check(piece.qtype == geometry.format,
+                              where + " qtype matches stored proposal/head");
+                        check(piece.layout == geometry.layout,
+                              where + " layout matches stored proposal/head");
+                        check(qdata.insert(piece.qdata).second,
+                              where + " has a distinct qdata pointer");
+                        if (r > 0) {
+                            check(model->shares[r - 1].head_end == share.head_begin,
+                                  "draft head shares are adjacent");
+                        }
+                        covered_rows += std::uint64_t(rows);
+                        if (r < selections.size()) {
+                            selected_bytes[r] =
+                                artifact::selected_geometry(geometry, selections[r]).bytes;
+                            selected_total += selected_bytes[r];
+                        }
+                    }
+                    check(!model->shares.empty() && model->shares.front().head_begin == 0 &&
+                              model->shares.back().head_end == mistral5::vocab,
+                          "draft head row ranges cover [0, vocab)");
+                    check(covered_rows == std::uint64_t(mistral5::vocab),
+                          "draft head piece row counts sum to the vocabulary");
+                    check(selected_total == geometry.bytes &&
+                              selected_total == proposal_bytes,
+                          "selected draft head pieces sum to the stored proposal/head bytes");
+                    check(!selected_bytes.empty() && selected_bytes[0] < proposal_bytes,
+                          "rank 0 selects less than the whole proposal/head");
+
+                    const auto accounted = mistral5::dense_weight_bytes(
+                        reader, share_span, true, true, false, false,
+                        EmbeddingResidency::Device);
+                    const auto without_draft_head = mistral5::dense_weight_bytes(
+                        reader, share_span, true, false, false, false,
+                        EmbeddingResidency::Device);
+                    check(accounted.size() == model->rank_bytes.size(),
+                          "dense draft-head accounting has one entry per rank");
+                    for (std::size_t r = 0;
+                         r < accounted.size() && r < model->rank_bytes.size(); ++r) {
+                        check(accounted[r] == model->rank_bytes[r],
+                              "rank_bytes matches dense_weight_bytes under draft_head=true");
+                        const std::uint64_t piece_bytes =
+                            r < selected_bytes.size() ? selected_bytes[r] : 0;
+                        check(accounted[r] == without_draft_head[r] + piece_bytes,
+                              "draft_head bytes add each rank's selected piece to "
+                              "draft_head=false bytes");
+                    }
+                    const auto no_mtp_draft_head = mistral5::dense_weight_bytes(
+                        reader, share_span, false, true, false, false,
+                        EmbeddingResidency::Device);
+                    const auto no_mtp = mistral5::dense_weight_bytes(
+                        reader, share_span, false, false, false, false,
+                        EmbeddingResidency::Device);
+                    check(no_mtp_draft_head == no_mtp,
+                          "dense_weight_bytes excludes proposal/head when MTP is disabled");
+                }
+            }
+        }
+    }
 
     // The split candidate lists obey the plan's rules and plan to the loaded shares.
     {
@@ -110,18 +218,27 @@ int main() {
                                     std::span<const double>(split));
         check(model != nullptr, "split model loads");
         if (model) {
-            check(model->shares.size() == 2, "two dense shares");
+            check(model->shares.size() == ids.size(), "dense shares for every device");
             check(model->target_attention > 0 && model->target_attention + 1 == model->attention,
                   "target attention layers exclude MTP");
-            check(model->rank_bytes.size() == 2, "rank byte entries for both ranks");
-            check(model->rank_weight_bytes(0) > model->rank_weight_bytes(1),
-                  "rank 0 keeps the whole dense layers, head and MTP");
+            check(model->rank_bytes.size() == ids.size(), "rank byte entries for every device");
+            for (std::size_t r = 1; r < model->rank_bytes.size(); ++r) {
+                check(model->rank_weight_bytes(0) > model->rank_weight_bytes(r),
+                      "rank 0 keeps the whole dense layers, head and MTP");
+            }
+            check(model->mtp.has_value(), "dense load without the draft head keeps the MTP block");
+            if (model->mtp) {
+                check(!model->mtp->head.has_value(),
+                      "dense load without the draft head leaves the whole head unset");
+                check(model->mtp->head_shares.empty(),
+                      "dense load without the draft head leaves head_shares empty");
+            }
 
             const std::span<const mistral5::TensorShare> share_span(model->shares);
             const auto accounted = mistral5::dense_weight_bytes(
                 reader, share_span, true, false, false, false, EmbeddingResidency::Device);
-            check(accounted.size() == 2 && accounted[0] == model->rank_bytes[0] &&
-                      accounted[1] == model->rank_bytes[1],
+            check(accounted.size() == model->rank_bytes.size() &&
+                      std::equal(accounted.begin(), accounted.end(), model->rank_bytes.begin()),
                   "dense_weight_bytes matches loaded device rank bytes under the load flags");
             const auto defaults = mistral5::dense_weight_bytes(reader, share_span);
             const auto all_disabled = mistral5::dense_weight_bytes(
@@ -152,17 +269,10 @@ int main() {
                 } catch (const std::invalid_argument&) { auto_rejected = true; }
                 check(auto_rejected, "dense_weight_bytes rejects an unresolved Auto placement");
             }
-            const std::uint64_t proposal_bytes = binding_group_bytes([](const std::string& name) {
-                return name == "proposal/head";
-            });
             if (proposal_bytes > 0) {
-                const auto with_draft_head = mistral5::dense_weight_bytes(
-                    reader, share_span, true, true, false, false, EmbeddingResidency::Device);
-                check(with_draft_head[0] == accounted[0] + proposal_bytes,
-                      "dense_weight_bytes adds the draft head only when enabled");
                 const auto head_without_mtp = mistral5::dense_weight_bytes(
                     reader, share_span, false, true, false, false, EmbeddingResidency::Device);
-                check(head_without_mtp[0] == accounted[0] - mtp_bytes,
+                check(head_without_mtp == all_disabled,
                       "dense_weight_bytes requires MTP for the draft head");
             }
             const std::uint64_t vision_bytes = binding_group_bytes([](const std::string& name) {
@@ -241,7 +351,7 @@ int main() {
             const int hidden = model->hidden();
             for (int i = 0; i < static_cast<int>(model->layers.size()); ++i) {
                 const auto& whole = model->layers[i];
-                for (std::size_t r = 0; r < 2; ++r) {
+                for (std::size_t r = 0; r < model->shares.size(); ++r) {
                     const auto& share = model->shares[r];
                     const auto& part  = model->dense_layer(r, i);
                     const std::string where = "layer " + std::to_string(i) + " rank " +
@@ -352,31 +462,31 @@ int main() {
                 }
             }
 
-            check(model->head_share(0).values > 0 && model->head_share(1).values > 0,
-                  "both ranks own head rows");
-            check(model->head_share(0).values + model->head_share(1).values ==
-                      model->head.values,
-                  "head shares cover the whole head");
-            for (std::size_t r = 0; r < 2; ++r) {
+            std::int64_t head_rows = 0;
+            for (std::size_t r = 0; r < model->shares.size(); ++r) {
+                check(model->head_share(r).values > 0, "every rank owns head rows");
+                head_rows += model->head_share(r).values;
                 const auto& share = model->shares[r];
                 const std::int64_t rows = share.head_end - share.head_begin;
                 check(model->head_share(r).data != nullptr &&
                           model->head_share(r).values == rows * hidden,
                       "head share rows match the vocabulary share");
             }
+            check(head_rows == model->head.values, "head shares cover the whole head");
+            const std::size_t absent = model->shares.size();
             int out_of_range = 0;
             try {
-                (void)model->rank_weight_bytes(2);
+                (void)model->rank_weight_bytes(absent);
             } catch (const std::out_of_range&) {
                 ++out_of_range;
             }
             try {
-                (void)model->dense_layer(2, 0);
+                (void)model->dense_layer(absent, 0);
             } catch (const std::out_of_range&) {
                 ++out_of_range;
             }
             try {
-                (void)model->head_share(2);
+                (void)model->head_share(absent);
             } catch (const std::out_of_range&) {
                 ++out_of_range;
             }
@@ -464,6 +574,32 @@ int main() {
             check(model->rank_bytes.empty(), "single-device rank bytes are empty");
             check(!model->layers.empty() && model->target_attention > 0,
                   "single-device whole layers load");
+        }
+    }
+
+    // A single device keeps the whole proposal head on its only device; Disk experts keep the
+    // whole dense weights and proposal head within one 12 GB card.
+    if (proposal_bytes > 0) {
+        DeviceContext single(ids.front());
+        single.bind_to_current_thread();
+        auto model = mistral5::load(reader, artifact_path, ExpertResidency::Disk, {},
+                                    /*mtp*/true, /*draft_head*/true, false, false,
+                                    EmbeddingResidency::Device, single, nullptr);
+        check(model != nullptr, "single-device draft-head model loads");
+        if (model) {
+            check(model->shares.empty(), "single-device draft-head shares are empty");
+            check(model->mtp.has_value(), "single-device draft-head load keeps the MTP block");
+            if (model->mtp) {
+                check(model->mtp->head.has_value(),
+                      "single-device draft-head load binds the whole draft head");
+                check(model->mtp->head_shares.empty(),
+                      "single-device draft-head load leaves head_shares empty");
+                if (model->mtp->head) {
+                    const auto& head = *model->mtp->head;
+                    check(head.n == mistral5::vocab && head.k == model->hidden(),
+                          "single-device draft head covers the whole vocabulary");
+                }
+            }
         }
     }
 
