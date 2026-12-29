@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.jpg" alt="Multi-Amped NanoChonk logo" width="256"></p>
+
 # Multi-Amped NanoChonk
 
 Multi-Amped NanoChonk is troed's fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all).
@@ -9,10 +11,9 @@ mirror of upstream's README.
 
 ## Performance vs upstream
 
-Several stages of optimizations have been made in this fork. The first two data columns are a historical
-matched comparison, not current production performance, on three NVIDIA RTX A2000 12 GB cards (`sm_86`)
-with host-resident experts. The final column is a separate 2026-12-27 fork-only run with a different
-build and preset.
+Reference measurements on three NVIDIA RTX A2000 12 GB cards (`sm_86`) with host-resident experts,
+greedy `temperature=0`, fresh prompts and medians of three runs. The historical columns are a matched
+comparison; the 2026-12-27 column is a separate fork-only run with a later build and preset. MTP is off.
 
 | Measurement | Raw upstream | Fork, earlier run | Fork, 2026-12-27 |
 |---|---:|---:|---:|
@@ -23,46 +24,35 @@ build and preset.
 | Three-request wall time (s) | 6.69 | 4.44 | 4.03 |
 | Shared context capacity (tokens) | 786,432 | 786,432 | 786,432 |
 
-The historical columns used raw-upstream build `1c8961410` and fork source `ab1567b0f7`; that source comparison
-did not record a separate dense binary hash. The preset used `--devices 0,1,2`, `--tensor-parallel`,
-`--expert-residency host`, `--expert-host-mib 48000`, `--expert-locked-mib 0`, `--expert-dma-share 1`,
-`--max-context 262144`, `--max-concurrency 3`, `--spec none`, `--kv-dtype rk4v4-e8`,
-`--prefill-chunk 2048`, `--vision`, and `--vision-residency overlay`.
-
-The 2026-12-27 run used build
-`2026-12-24.3+2026-12-24.3-35-g3a419fe5d-dirty` and preset `d1-auto-chunk3072.ini`, with
-`--devices 0,1,2`, `--tensor-parallel`, `--expert-residency host`, `--expert-fxs`,
-`--expert-dma-share auto`, `--max-context 262144`, `--max-concurrency 3`, `--kv-dtype rk4v4-e8`,
-`--prefill-chunk 3072`, `--vision`, `--vision-residency overlay`, and no `spec` (MTP off).
-
-Throughput values are medians of three runs with greedy `temperature=0` and fresh prompts; shared context
-capacity is reported KV capacity, not a throughput measurement.
-The 2026-12-27 run used fresh unique nonces, cold prompt KV caches, and `ignore_eos`.
-Workloads were short-prompt single-request decode, fresh prefill of approximately 2,866 tokens, and
-three-request decode.
-
-MTP has not produced a consistent performance increase because it uses VRAM that competes with experts.
-The separate 2026-12-27 run is not matched to the historical columns: its three-request per-request median
-was 39.52 tok/s versus 40.05 tok/s for the earlier fork run.
+Shared context capacity is reported KV capacity, not a throughput measurement.
 
 ## Changes in Multi-Amped NanoChonk
 
-- **Host-expert placement.** Profile-ordered pinned host placement and exclusive VRAM↔host slots
-  with `--expert-fxs`.
-- **Prompt and expert exchange overlap.** Peer expert delivery and asynchronous reply receipt
-  overlap transfers with computation; matched checks produced byte-identical outputs.
+- **Host-expert placement.** Profile-ordered pinned host placement and exclusive VRAM↔host expert
+  slots with `--expert-fxs`. The slot pool protects nine tenths of its cache slots, keeps empty host
+  chunks pinned for reuse, and biases expert delivery toward the rank with the largest cache.
+- **Prompt and expert exchange overlap.** Peer expert delivery and reply receipt overlap
+  computation; peer products are written directly into rank 0, small stage-link payloads are written
+  directly between cards, and one-kernel exchanges skip publish fences.
+- **Mistral 5 prompt and decode execution.** Prompt spans up to 16,384 tokens beside an elastic
+  expert cache, any chunk count fits a span, concurrent prefills run in lockstep dense-parallel
+  bands, and decode graphs cover up to three slots.
+- **Streaming sparse-attention indexer.** For calls wider than eight tokens, the indexer scores
+  8,192-key slices and keeps only each token's top candidates in a compact workspace, preserving
+  exact selection.
 - **Disabled-thinking template.** The Mistral 5 chat template closes an empty thinking block when
   thinking is disabled.
 - **Optional file-backed token embedding.** `--embedding-residency file` stages Mistral 5 Nano's
-  token rows from the artifact file in bounded 256-row buffers, saving about 1.5 GiB of host RSS
-  with identical output. On the balanced production A/B (host experts, no drafts), short decode
-  and filler prefill were within 1% of the mapped host table, 5.8k random-token prefill was 1.1%
-  slower (pair medians -1.8% and -0.4%, within the host arm's 2.8% repeat spread, while reading
-  2.3–9.1 MB from storage per request, with best-effort row page readahead), and three-request
-  decode was 1.7% slower inside the host range; every workload met the 1.5%/3% gate. The
-  production service was restored to the baseline binary after measurement.
-- **Dense tensor parallelism (experimental).** Mistral 5 Nano dense tensor-parallel work is
-  included, but is not presented as a validated production configuration.
+  1.5 GiB token table from the artifact in bounded buffers instead of host RAM, saving about 1.5 GiB
+  of host RSS with identical output. `auto` selects it beside host or disk experts when mapping is
+  available and MTP is off.
+- **Model server metrics.** `/metrics` reports `ninfer:model_prefill_tokens_per_second`,
+  `ninfer:model_decode_tokens_per_second`, `ninfer:model_requests_running` and
+  `ninfer:model_requests_waiting` per served model.
+- **Dense tensor parallelism.** With `--tensor-parallel`, Mistral 5 Nano splits its dense GDN
+  heads, attention query heads, shared/MLP rows and head rows across the GPUs for calls up to 64
+  tokens; longer prompts, MTP and vision run on the first GPU. This is the configuration used by
+  our three-card production preset.
 - **Selected upstream changes.** Selected upstream fixes and performance changes are integrated as
   they are reviewed and ported. Upstream's current documentation may describe changes not present
   in this fork.
