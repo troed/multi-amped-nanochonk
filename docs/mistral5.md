@@ -261,22 +261,23 @@ One cell takes one token. Each row has an extra separator, with an image end tok
 row. The default upper bound is 3025 cells per image. The processor also applies the context
 limit. Causal scoring accepts text.
 
-Without `--spec`, one request at a time with its experts on the GPU, in RAM on Volta and newer
-cards, or on disk on those with at least 30 GiB of memory, drafts two tokens a round with the MTP
-block. With RAM or disk experts a round ends at the first draft at or below 0.5
-(`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it off. Beside the drafts a
+Without `--spec`, up to eight slots (`--max-concurrency`) with its experts on the GPU or in RAM
+on Volta and newer cards, and one slot with them on disk on those with at least 30 GiB of memory,
+draft two tokens a round with the MTP block. With RAM or disk experts a round ends at the first
+draft at or below 0.5 (`--draft-min-p 0.5`), on Turing at or below 0.8, and the block computes no
+draft after it; `--spec none` turns drafting off. Beside the drafts a
 round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which proposes where the reply
 repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens of code, prose,
 arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0 tok/s with it and
 234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1, 240.2 and 217.7
 against 206.6, 197.6, 235.4 and 221.2 with RAM experts, and 209.3, 212.2, 243.6 and 220.0 against
-209.4, 199.4, 238.2 and 221.0 with disk experts. With RAM experts two requests at once draft too:
-on an RTX 3090, two clients each sending those four prompts for 512 tokens decoded 120.2 tok/s
-together against 109.7 without drafts, and 117.7 against 108.7 at the release's sampling; four
-clients decoded 125.5 against 137.2 and eight 182.2 against 188.9, so more requests run without
-drafts, as several requests do with device or disk experts. Disk experts on cards with less
-memory and RAM experts on Pascal run without drafts: a verification needs more experts than a
-step, and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
+209.4, 199.4, 238.2 and 221.0 with disk experts. Several slots draft with device and host experts:
+on an RTX 3090 with host experts, clients that sent file edits, chats and JSON lists decoded 236,
+170 and 199 tok/s together against 132, 155 and 148 without drafts for two of them, 239, 220 and
+282 against 190, 214 and 240 for four, and on eight slots 228, 258 and 282 against 218, 257 and
+264 for six and 236, 302 and 312 against 239, 305 and 315 for eight. Several slots with disk
+experts, disk experts on cards with less memory and RAM experts on Pascal run without drafts: a
+verification needs more experts than a step, and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
 256 new tokens, two drafts decoded 125.2 instead of 110.2 tok/s on an RTX 5090 and 55.6 instead of
 49.4 on a Tesla V100 32 GB, both with about 60% of the experts in their caches, but 42.1 instead of
 44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding
@@ -530,14 +531,22 @@ into rows, which every release reads. Flash's experts stay in rows.
 
 ### AVX2 host experts
 
-For a single input to a CPU expert, the AVX2 kernel uses byte shuffles to decode MXFP4
-codes. F16C widens the exact half values to FP32 before the scale multiplication. Two to
+For a single input to a CPU expert, the AVX2 kernel decodes MXFP4 codes with byte shuffles and
+F16C. A block's scale is a power of two: where all its products are normal halves (scale bytes 114
+to 140) the shuffled values already hold it, and a block of any other scale multiplies in FP32. Two to
 four inputs of a matrix in rows share a scaled lookup table; column tiles are read once for each
 input. All paths use the same FP32 sums, activation and BF16 rounding as the GPU. The AVX2 backend
 already requires F16C.
 
-Reduction in median time for one matrix on one CPU core. Each of twelve alternating pairs
-uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
+One thread, 64 rows of an up product with its activation (768 columns, synthetic weights, 2.4% of the
+blocks outside that range), median of 41 series against the kernel that multiplies every block's
+scale: 9.80 → 8.72 µs on a Xeon E5-2673 v4 and 4.38 → 3.49 µs on a Threadripper PRO 3945WX, with the
+same bits. A whole model gains less, as the GPU computes most experts: the author of [issue
+1433](https://github.com/iamwavecut/ninfer-all/issues/1433), who proposed it, measured 89.7 → 90.4
+tok/s over 30 prompts with a similar kernel on a Xeon E5-2680 v4 beside an RTX 2080 Ti.
+
+Byte shuffles against a table of FP32 values, both multiplying the scale in FP32: reduction in median
+time for one matrix on one CPU core. Each of twelve alternating pairs uses sixteen matrices. Inputs are synthetic. The EPYC run uses the first 32 up and down
 matrices from the Nano artifact. The remaining weights are synthetic, including all Flash
 weights.
 
@@ -546,7 +555,7 @@ weights.
 | EPYC 7V13 | 10.8% | 9.7% | 10.1% | 10.6% |
 | Ryzen 9 5900 | 11.3% | 12.1% | 11.6% | 11.9% |
 
-The new path took less time in 95 of 96 pairs. One Flash up pair on the EPYC took 1.16%
+The shuffles took less time in 95 of 96 pairs. One Flash up pair on the EPYC took 1.16%
 longer.
 
 For the CLI comparison, Nano used host experts on the EPYC and an RTX 4090 at 450 W
@@ -744,7 +753,7 @@ largest score is below its bound. The checkpoint specifies up to
 ([Run](#run)); otherwise each sequence reserves its configured capacity at startup.
 
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
-result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
+result. With the experts on the GPU, a call of up to 16 tokens runs the two at the same time, on
 two CUDA streams. The router scores 512 experts with a sigmoid,
 adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
 `--experts-per-token N` (1 to 16, lossy, [experimental routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing)) takes `N` experts a token
@@ -804,10 +813,10 @@ routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Bla
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
-A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
+A call of up to 16 tokens multiplies the matrices that share an input in one kernel. On a card
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
 the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
-eight tokens at a time: the fixed weights are read once for all of them, and each request's
+16 tokens at a time: the fixed weights are read once for all of them, and each request's
 recurrence and attention advance its own state.
 
 ## Checks on a real artifact

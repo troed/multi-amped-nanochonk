@@ -528,8 +528,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_mistral5_artifact(options.artifact_path)) {
-        // Mistral 5 Nano drafts with its MTP block while it serves one request at a time with its
-        // experts on the GPU or in host memory, two drafts a round. With host experts a
+        // Mistral 5 Nano drafts with its MTP block up to eight slots with its experts on the GPU
+        // or in host memory, and one slot with disk experts, two drafts a round. With host experts a
         // verification's three tokens share the experts the GPU cache lacks, and a floor ends a round
         // at its first draft at or below it, so that rounds whose drafts would fail copy fewer of
         // them. 256 greedy tokens, every answer the same per card: after 4,096 tokens an RTX 5090
@@ -550,16 +550,17 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // tok/s with it against 234.4, 222.1, 271.6 and 253.3 without it with device experts, and
         // 206.5, 209.1, 240.2 and 217.7 against 206.6, 197.6, 235.4 and 221.2 with host experts, and
         // 209.3, 212.2, 243.6 and 220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. Four
-        // lookup drafts instead of seven lost 0.8% with device experts. With host experts it also
-        // drafts while it serves two requests at once: on an RTX 3090, two clients each sending
-        // the four prompts for 512 tokens decoded 120.2 tok/s together against 109.7 without
-        // drafts (120.0 without the lookup) and 117.7 against 108.7 at the release's sampling;
-        // four decoded 125.5 against 137.2 and eight 182.2 against 188.9.
-        const bool drafted_concurrency =
-            options.max_concurrency == 1 ||
-            (options.expert_residency == ExpertResidency::Host &&
-             options.max_concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency);
-        if (drafted_concurrency &&
+        // lookup drafts instead of seven lost 0.8% with device experts. Several slots draft with
+        // device and host experts: on an RTX 3090 with host experts, clients that sent file edits,
+        // chats and JSON lists decoded 236, 170 and 199 tok/s together against 132, 155 and 148
+        // without drafts for two of them, 239, 220 and 282 against 190, 214 and 240 for four, and
+        // on eight slots 228, 258 and 282 against 218, 257 and 264 for six and 236, 302 and 312
+        // against 239, 305 and 315 for eight.
+        const std::uint32_t drafted_requests =
+            options.expert_residency == ExpertResidency::Disk
+                ? 1U
+                : SpeculativeOptions::kAutomaticNanoDraftConcurrency;
+        if (options.max_concurrency <= drafted_requests &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
             if (options.expert_residency != ExpertResidency::Device) {

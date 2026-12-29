@@ -307,7 +307,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_widths(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+    run.lookup_tokens = lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                       "Mistral 5")
                             .rows;
     run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));

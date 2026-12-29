@@ -241,6 +241,8 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    // The most drafts of a lone request's next copy, where copies grow (runtime::copy_width).
+    std::uint32_t copy_width = 0;
 };
 
 template<class Instance>
@@ -292,6 +294,8 @@ struct SequenceCore<Instance>::Impl {
     // (--draft-tokens).
     // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
     const std::uint32_t lookup_drafts, copy_drafts, model_drafts;
+    // Whether a lone request's copies grow past copy_drafts while they are accepted whole.
+    const bool copies_grow = copy_drafts != 0 && copy_drafts < lookup_drafts;
     const SpeculativeBackend backend;
     const bool draft_probes;
     // Verify through the first edge or prefix at or below the requested probability.
@@ -2444,12 +2448,12 @@ struct SequenceCore<Instance>::Impl {
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
-    // output exact. The count proposed, 0 without a match.
-    std::uint32_t lookup(Request& r, std::uint32_t steps, TokenId* out) {
+    // output exact. A copy takes at most `copies` of them. The count proposed, 0 without a match.
+    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
-            ledger, lookup_ngram, std::min(steps, copy_drafts), out, slots[r.slot].lookup_cursor,
+            ledger, lookup_ngram, std::min(steps, copies), out, slots[r.slot].lookup_cursor,
             &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
         ledger.pop_back();
         return found;
@@ -2483,6 +2487,14 @@ struct SequenceCore<Instance>::Impl {
                 samplers.clear();
             }
             instance.executor->draft(sequences, anchors, steps, drafted, confidence, samplers);
+            NINFER_CUDA_STAGE("draft");
+        } else if constexpr (requires {
+                                 instance.executor->draft(sequences, anchors, steps, drafted,
+                                                          confidence, draft_floor, joint_floor);
+                             }) {
+            // A chain of drafts ends where the floor cuts it.
+            instance.executor->draft(sequences, anchors, steps, drafted, confidence, draft_floor,
+                                     joint_floor);
             NINFER_CUDA_STAGE("draft");
         } else if constexpr (requires { instance.executor->draft(sequences, anchors, steps, drafted, confidence); }) {
             instance.executor->draft(sequences, anchors, steps, drafted, confidence);
@@ -2550,7 +2562,10 @@ struct SequenceCore<Instance>::Impl {
                     std::min<std::uint32_t>(request->words_fed ? copy_steps : lookup_steps,
                                             max_context - request->position - 1);
                 std::vector<TokenId> proposal(room);
-                const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
+                const std::uint32_t copies =
+                    decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
+                std::uint32_t found =
+                    room != 0 ? lookup(*request, room, copies, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -3080,6 +3095,12 @@ struct SequenceCore<Instance>::Impl {
             r.speculative.rounds += 1;
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            if (copies_grow && model_prefix[j] == 0 && draft_extents[j] != 0 &&
+                !slots[r.slot].lookup_cursor.rows) {
+                r.copy_width = runtime::copy_width(std::max(copy_drafts, r.copy_width),
+                                                   draft_extents[j], std::uint32_t(drafts_n),
+                                                   copy_drafts, lookup_drafts);
+            }
             if (model_prefix[j] == 0 || draft_extents[j] > model_prefix[j]) {
                 // A mixed round counts only the verified suffix as lookup drafts.
                 ++r.speculative.ngram_rounds;

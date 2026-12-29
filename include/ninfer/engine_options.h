@@ -146,10 +146,10 @@ struct SpeculativeOptions {
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP, a lookup of kAutomaticLookupNgram tokens beside it for the rows of
-    // tables alone (lookup_rows_only) unless lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
-    // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
-    // newer (also at max_concurrency up to kAutomaticNanoHostDraftConcurrency) and with disk
-    // experts on those with at least kAutomaticNanoDiskDraftMemory bytes,
+    // tables alone (lookup_rows_only) unless lookup_ngram is set; Mistral 5 Nano with its MTP
+    // block, kAutomaticNanoDraftTokens a round, at max_concurrency up to
+    // kAutomaticNanoDraftConcurrency with device and host experts, and at 1 with disk experts
+    // on those with at least kAutomaticNanoDiskDraftMemory bytes,
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
     // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
     // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
@@ -178,7 +178,7 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticNanoDraftMinP             = 0.5F;
     static constexpr float kAutomaticNanoTuringDraftMinP       = 0.8F;
     static constexpr std::size_t kAutomaticNanoDiskDraftMemory = std::size_t{30} << 30;
-    static constexpr std::uint32_t kAutomaticNanoHostDraftConcurrency = 2;
+    static constexpr std::uint32_t kAutomaticNanoDraftConcurrency      = 8;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
     static constexpr std::uint32_t kAutomaticGgufDFlash2Tokens        = 3;

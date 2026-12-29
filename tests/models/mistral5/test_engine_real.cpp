@@ -269,18 +269,20 @@ void check_drafting(const char* artifact, ExpertResidency place) {
            "Gumbel sampling with MTP gives the same tokens for the same seed");
 }
 
-// Automatic drafting with host experts: two requests at once draft, four do not.
-void check_automatic_concurrency(const char* artifact) {
+// Without --spec the Engine drafts up to a count of slots with the experts on the device or in RAM.
+void check_automatic_concurrency(const char* artifact, ExpertResidency place) {
     const PromptInput prompt =
         chat("Write a Python function that returns the n-th Fibonacci number, with a docstring.",
              false);
-    for (const std::uint32_t concurrency : {2U, 4U}) {
-        EngineOptions options         = base(artifact, ExpertResidency::Host, concurrency);
+    const std::uint32_t most = SpeculativeOptions::kAutomaticNanoDraftConcurrency;
+    for (const std::uint32_t concurrency : {most, 2 * most}) {
+        EngineOptions options         = base(artifact, place, concurrency);
         options.speculative.automatic = true;
         Engine engine(options);
         const SpeculativeOptions& chosen = engine.options().speculative;
-        const bool drafts = concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency;
-        const std::string name = "host experts at concurrency " + std::to_string(concurrency);
+        const bool drafts = concurrency <= SpeculativeOptions::kAutomaticNanoDraftConcurrency;
+        const std::string name =
+            std::string(place_name(place)) + " experts at concurrency " + std::to_string(concurrency);
         expect((chosen.backend == SpeculativeBackend::Mtp) == drafts,
                name + (drafts ? " drafts with MTP" : " runs without drafts"));
         const auto result = engine.generate(engine.prepare(prompt), greedy(64, false));
@@ -492,9 +494,8 @@ int main() {
         const ExpertResidency first = placements().front();
         check_placements(artifact);
         check_drafting(artifact, first);
-        const auto places = placements();
-        if (std::find(places.begin(), places.end(), ExpertResidency::Host) != places.end()) {
-            check_automatic_concurrency(artifact);
+        for (const ExpertResidency place : placements()) {
+            if (place != ExpertResidency::Disk) { check_automatic_concurrency(artifact, place); }
         }
         check_thinking_budget(artifact, first);
         if (const char* image = std::getenv("NINFER_MISTRAL5_IMAGE")) {

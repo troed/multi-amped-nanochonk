@@ -803,28 +803,32 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
 }
 
 // The up product is one in lanes 0 and 31. The clamped tanh rounds to one in BF16.
-// Read one of those lanes per down row, with scales outside the finite nonzero half range.
+// Read one of those lanes per down row, with scales outside the finite nonzero half range and at
+// both ends of the scales whose products are normal halves (114 and 140) and just past them.
 void single_expert_scales() {
     using Backend = ops::GgufCpuBackend;
     if (!ops::gguf_cpu_backend_available(Backend::Avx2)) { return; }
     constexpr float magnitudes[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
-    std::vector<std::byte> up(32 * 17), down(32 * 17);
-    for (int r = 0; r < 32; ++r) {
-        up[17 * r] = std::byte{157};
-        if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
-        down[17 * r]                     = std::byte(r < 16 ? 97 : 157);
-        down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
-    }
-    const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
+    constexpr int scales[][2]    = {{97, 157}, {113, 141}, {114, 140}, {127, 118}};
     const std::int32_t ids[] = {0};
     std::vector<B> x(32, B(0.0F)), y(32);
     x[0] = B(0x1p-30F);
     CpuExperts cpu(32, 32, 1, false, Backend::Avx2);
-    cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
-                 reinterpret_cast<std::byte*>(y.data()), nullptr});
-    for (int r = 0; r < 32; ++r) {
-        const float value = std::ldexp(magnitudes[r % 8], r < 16 ? -30 : 30);
-        expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
+    for (const auto& scale : scales) {
+        std::vector<std::byte> up(32 * 17), down(32 * 17);
+        for (int r = 0; r < 32; ++r) {
+            up[17 * r] = std::byte{157};
+            if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
+            down[17 * r]                     = std::byte(scale[r / 16]);
+            down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
+        }
+        const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
+        cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
+                     reinterpret_cast<std::byte*>(y.data()), nullptr});
+        for (int r = 0; r < 32; ++r) {
+            const float value = std::ldexp(magnitudes[r % 8], scale[r / 16] - 127);
+            expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
+        }
     }
 }
 
@@ -1223,8 +1227,9 @@ void products(int n, int used, bool tabled = false, int routes = selected, int s
             }
         }
         for (int i = p % stride; i < latent; i += stride) {
-            close(y[p * latent + i], rounded(dot(down, ids[p], i, width, &mid[p * width])), 1e-4,
-                  "expert down", .008);
+            double size    = 0;
+            const double s = dot(down, ids[p], i, width, &mid[p * width], &size);
+            close(y[p * latent + i], rounded(s), 1e-4 + 1e-5 * size, "expert down", .008);
         }
     }
     for (int t = 0; t < n; ++t) {
@@ -2428,10 +2433,12 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        // Inputs of up to 48 KiB staged in shared memory, larger ones in registers: seven tokens, four
-        // of 7168 columns (56 KiB), two of 12544 (49 KiB).
-        for (const auto [n, cols] : {std::pair{1, 3072}, std::pair{2, 3072}, std::pair{3, 768},
-                                     std::pair{7, 5632}, std::pair{4, 7168}, std::pair{2, 12544}}) {
+        // Input rows in registers (up to six tokens), staged whole (up to 48 KiB) and in a ring,
+        // with odd and even counts of 256 columns.
+        for (const auto [n, cols] :
+             {std::pair{1, 3072}, std::pair{2, 12544}, std::pair{3, 768}, std::pair{6, 7168},
+              std::pair{7, 3072}, std::pair{8, 256}, std::pair{8, 2816}, std::pair{7, 5632},
+              std::pair{9, 3072}, std::pair{12, 3328}, std::pair{16, 1536}, std::pair{16, 7168}}) {
             for (int form : {0, 1, 2}) { projections(n, cols, form); }
         }
         decoded(1001, 3072);
