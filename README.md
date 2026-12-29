@@ -83,6 +83,39 @@ vision-residency = overlay
 load-on-startup = true
 ```
 
+## Undervolting and overclocking
+
+The cards use [nvuv](https://github.com/doums/nvuv) for an indirect undervolt: lock the maximum
+core clock and apply a positive clock offset. The power limit (`-w`) is untouched; the 75 W VIX
+stack owns power.
+
+Production uses a uniform **+300 offset at lock 210..1500**. Rates were measured on the production
+preset above (3-GPU tensor parallelism, Mistral-5-Nano): three concurrent 2048-token decode
+requests and two ~44.8K-token prefill prompts, using engine `/metrics` deltas after warmup.
+Single runs; decode noise is ±2–3%, and prefill varies by a few percent between engine instances.
+
+![Decode and prefill vs clock locks and offsets](docs/assets/undervolt-clock-matrix.svg)
+
+| Configuration | Decode (tok/s) | Prefill (tok/s) | Box power (W) | J/token |
+|---|---:|---:|---:|---:|
+| Default, no lock | 109.2 | 1892 | ~219 | 2.01 |
+| Lock 210..1600 | 108.0 | 1887 | ~198 | 1.83 |
+| Lock 210..1500 | 104.9 | 1893 | ~180 | 1.72 |
+| Lock 210..1400 | 100.2 | 1896 | ~164 | 1.64 |
+| Lock 1500, offset 0 | 106.6 | 1837 | ~181 | 1.70 |
+| Lock 1500, offset +200 | 105.9 | 1965 | ~158 | 1.49 |
+| **Lock 1500, offset +300 — production** | **106.5** | **1966** | **~158** | **1.48** |
+| Lock 1500, offset +350 | 106.5 | 2044 | ~147 | 1.38 |
+| Lock 1500, offset +400 (cold only) | 104.1 | 2006 | ~137 | 1.31 |
+
+Lock-only rows: 2026-12-27. Offset rows: 2026-12-29. +400 is warm-unstable (Xid 13/31 crashes),
+so it is not used.
+
+**Prefill is currently GPU0-limited.** In the 3-GPU tensor-parallel setup, GPU0 handles the long
+prompts: during the measured prefill it draws 72 W and peaks at 80 °C, versus 39.6 W / 72 °C and
+32.8 W / 63 °C on the other cards. The offset improves prefill throughput, but this single-GPU
+path remains the bottleneck.
+
 ## Documentation and license
 
 - [Mistral 5 Nano guide and quick start](docs/mistral5.md#run)
