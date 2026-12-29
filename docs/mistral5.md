@@ -43,11 +43,43 @@ starts the API server. Choose the expert placement for your machine.
 
 With host or disk placement, the device holds about 5.6 GiB of fixed text weights, banks for
 one or two layers' experts, and a cache sized from free memory. The 1.5 GiB token embedding then
-stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
-on the GPU. The GPU copies and runs part of the
-experts a decode step misses in the cache while CPU threads compute the others from the host
-copy, bit for bit as the GPU would. Each sequence's attention and indexer rows then take device
-memory only as far as its position reaches, in 2 MiB pages, beside an expert cache that returns
+stays off the device. `--embedding-residency auto` (the default) selects `file` when the resolved
+speculative backend is not MTP (no drafts, lookup-only, or automatic drafting that chose none) and
+the artifact's table is one contiguous BF16 binding in one mappable file; it selects `host`, the
+mapped pinned-host table that the GPU reads in place, otherwise, including every resolved MTP
+backend (even when some concurrent rounds draft none), multi-file or overlay tables and platforms
+without the mapping. `--embedding-residency device` puts the table on the GPU. With `file`, each
+embedding call gathers its rows (one BF16 row per token) from the artifact's read-only mapping, or
+through the artifact reader when the table is split or mapping is unavailable, into a 256-row
+pinned host staging block, copies them to a 256-row device staging block (1.5 MiB each for Nano),
+and embeds from those rows. For a mapped table, a gather of 64 or more rows requests best-effort
+page readahead for each row's page range before copying so a long prompt's storage faults overlap;
+smaller decode batches copy directly. Rows stay in the artifact's files: rows read often may remain
+in the OS page cache, but that is not guaranteed under memory pressure, and cold rows can wait
+on storage.
+
+Outputs are bit-for-bit the same as `device` and `host`, including under CUDA graphs, MTP and
+lookup drafting, and dense tensor parallelism. `file` applies to Mistral 5 Nano only and is refused
+for other families and for a table tied to another binding. On the three-RTX-A2000 production
+preset (host experts, no drafts; balanced-order fresh starts A1/B1/B2/A2, two repeats per run, no
+page-cache drop), `file` cut process RSS from 42,651 to 41,098 MiB and raised start-snapshot
+`MemAvailable` from 11.3 to 12.9 GiB, with identical 96-token greedy output (SHA-256 `a74bf303…`)
+in every arm.
+Medians against host: short decode 61.2 against 61.1 tok/s (+0.3%); 2.9k-token filler prefill 1536
+against 1537 tok/s (-0.1%); 7.9k-token filler prefill 1969 against 1986 tok/s (-0.9%); 5.8k-token
+random-hex prefill 1947 against 1969 tok/s (-1.1%, pair medians -1.8% and -0.4%, within the host
+arm's 2.8% repeat spread, while reading 2.3–9.1 MB from storage per request); three-request
+aggregate decode 95.5 against 97.2 tok/s (-1.7%, within the host range 93.2–97.3 tok/s;
+per-request mean 39.5 against 40.0 tok/s, -1.1%). All workloads met the gate criteria (1.5%
+prefill, 3% decode/concurrent, and the host spread); the first heavy request after a fresh start
+was slower in both arms (filler prefill 1.24–1.37k against 1.70–1.72k tok/s first to second
+repeat). This is a page-cache-pressure caveat, not a cold-cache measurement, since
+no caches were dropped.
+
+The GPU copies and runs part of the experts a decode step misses in the cache while CPU threads
+compute the others from the host copy, bit for bit as the GPU would. Each sequence's attention and
+indexer rows then take device memory only as far as its position reaches, in 2 MiB pages, beside
+an expert cache that returns
 experts to make room for them and takes the room back when a sequence ends; the start log reports
 the rows' upper bound. Where the sequences' rows cannot all reach `--max-context` even with the
 narrowest prompt chunk, but one whole context fits, the sequences share the room there is, as

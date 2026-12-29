@@ -6,6 +6,7 @@
 #include "text/structured_output.h"
 
 #include "artifact/reader.h"
+#include "models/mistral5/embedding.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/load.h"
 #include "core/device.h"
@@ -25,9 +26,11 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
+#include "runtime/engine/embedding_policy.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
+#include "runtime/engine/weight_values.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
@@ -106,8 +109,19 @@ EngineOptions with_family_context_cache(EngineOptions options) {
 // The host token embedding is a load placement of Qwen3.5, of Flash-Next's family, of Mistral 5
 // Nano and of Muse Glimmer; the other families bind their own tables on the device, which `auto`
 // selects for them and for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts,
-// whose device cache takes the memory, and Muse Glimmer's BF16 table of 2.5 GiB to the host.
+// whose device cache takes the memory: File when no MTP backend is resolved and the artifact maps
+// the table directly from one file, Host otherwise (see resolve_mistral5_embedding). Muse
+// Glimmer's BF16 table of 2.5 GiB goes to the host. File-backed token tables belong to Mistral 5
+// Nano only and pass through resolved; this runs after with_family_speculation so Mistral 5 sees
+// the resolved backend.
 EngineOptions with_family_embedding(EngineOptions options) {
+    if (options.embedding_residency == EmbeddingResidency::File) {
+        if (!runtime::is_mistral5_artifact(options.artifact_path)) {
+            throw std::invalid_argument(
+                "--embedding-residency file applies to Mistral 5 Nano artifacts");
+        }
+        return options;
+    }
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
         return options;
@@ -121,8 +135,20 @@ EngineOptions with_family_embedding(EngineOptions options) {
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
             "Qwen3.8-Flash-Next's family, Mistral 5 Nano and Muse Glimmer");
     }
-    const bool host = (mistral5 && options.expert_residency != ExpertResidency::Device) ||
-                      (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
+    if (mistral5) {
+        const bool experts_off_device = options.expert_residency != ExpertResidency::Device;
+        const auto backend            = options.speculative.backend;
+        bool file_suits               = false;
+        if (experts_off_device && backend != SpeculativeBackend::Mtp) {
+            const artifact::Reader reader(options.artifact_path, {},
+                                          runtime::weight_values(options));
+            file_suits = models::mistral5::file_embedding_suits(reader);
+        }
+        options.embedding_residency =
+            runtime::resolve_mistral5_embedding(experts_off_device, backend, file_suits);
+        return options;
+    }
+    const bool host = muse && runtime::muse_glimmer_host_embedding(options.artifact_path);
     options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;
     return options;
 }
@@ -736,8 +762,8 @@ EngineOptions prepared_engine_options(EngineOptions options) {
         options.hybrid_experts.record_profile.clear();
         options.slot_auto_save.enabled = false;
     }
-    return runtime::normalize_engine_options(with_family_speculation(with_family_context_cache(
-        with_family_attention(with_family_steering(with_family_vision(with_family_embedding(
+    return runtime::normalize_engine_options(with_family_embedding(with_family_speculation(
+        with_family_context_cache(with_family_attention(with_family_steering(with_family_vision(
             with_family_kv_host_tier(with_expert_options(std::move(options))))))))));
 }
 

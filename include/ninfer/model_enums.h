@@ -56,18 +56,24 @@ enum class VisionResidency : std::uint8_t {
 
 // Where the input token embedding lives (Qwen3.5, Flash-Next's family and Mistral 5 Nano). The
 // table is only read as a gather of one row per token, so it can stay in host RAM that the device
-// reads in place.
+// reads in place, or, for Mistral 5 Nano, in the artifact's files.
 enum class EmbeddingResidency : std::uint8_t {
     // In the primary device's weight arena.
     Device,
     // In page-locked host RAM mapped into the primary device's address space: the gather reads
     // each step's rows over the bus, and the table's device memory goes to the KV cache.
     Host,
-    // Mistral 5 Nano: Host beside host or disk experts. Qwen3.5 family:
-    // Host where the freed device memory goes to a KV pool that takes all free memory (automatic
-    // capacity with the hybrid prefix cache), no drafter reads the table and the table is the
-    // gather's alone (untied, not transcoded), on a Linux driver with the host's pinning headroom
-    // left; Device otherwise. Startup resolves it.
+    // In the artifact's files: each gather reads its rows through the artifact reader or read-only
+    // mapping into bounded staging, and hot rows may remain in the OS page cache. Mistral 5 Nano
+    // only.
+    File,
+    // Mistral 5 Nano: Device beside device experts. Beside host or disk experts: File when the
+    // resolved speculative backend is not MTP and the table maps directly from one artifact
+    // file; Host otherwise, including every resolved MTP backend and tables that need the reader
+    // fallback. Qwen3.5 family: Host where the freed device memory goes to a KV pool that takes
+    // all free memory (automatic capacity with the hybrid prefix cache), no drafter reads the
+    // table and the table is the gather's alone (untied, not transcoded), on a Linux driver with
+    // the host's pinning headroom left; Device otherwise. Startup resolves it.
     Auto,
 };
 

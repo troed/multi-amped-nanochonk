@@ -93,6 +93,9 @@ struct MemorySummary {
     // than the card holds), which leaves the difference only a lower bound.
     std::optional<std::size_t> cuda_graph_measured_bytes = 0;
     std::size_t kv_payload_bytes                  = 0;
+    // Pinned host staging bytes of a file-backed token embedding; its device staging block is
+    // part of workspace.
+    std::size_t embedding_staging_bytes = 0;
     // KV host tier: the pinned host memory backing the KV pool's last pages, and how many of the
     // Main pool's pages (and of the MTP pool's) lie there; zero without a tier.
     std::size_t kv_host_tier_bytes   = 0;

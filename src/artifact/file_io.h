@@ -3,10 +3,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <span>
 
 namespace ninfer::artifact {
+
+// A read-only view of contiguous bytes in one input file. The shared pointer owns the mapping
+// (or other backing) and keeps the bytes valid after the owning InputFile or Reader is gone.
+struct MappedRange {
+    std::shared_ptr<const std::byte> data;
+    std::uint64_t bytes = 0;
+
+    explicit operator bool() const noexcept { return data != nullptr; }
+};
 
 // Direct reads require aligned offsets and buffers. A short final direct block is allowed;
 // read_exact always requires the complete requested byte range. Both may run on several threads
@@ -27,6 +37,9 @@ public:
                                           std::span<std::byte> destination) const;
     [[nodiscard]] std::size_t read_direct(std::uint64_t offset,
                                           std::span<std::byte> destination) const;
+    // Map a read-only range of this file, or return an empty range when mapping is unavailable,
+    // fails, or the range exceeds the file.
+    [[nodiscard]] MappedRange map_readonly(std::uint64_t offset, std::uint64_t bytes) const;
 
 private:
     std::filesystem::path path_;

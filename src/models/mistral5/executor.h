@@ -85,6 +85,9 @@ struct Memory {
     // The image encoder's activations (in workspace_bytes) and, streamed, its window of two
     // block slots on the device (in workspace_bytes too) and its blocks in pinned host memory.
     std::uint64_t vision_encode_bytes{}, vision_window_bytes{}, vision_pinned_bytes{};
+    // The pinned host staging block of a file-backed token embedding; the device staging block
+    // is included in workspace_bytes.
+    std::uint64_t embedding_pinned_bytes{};
     bool kv_grows{};
     // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
     // sequence holds with the whole pool.

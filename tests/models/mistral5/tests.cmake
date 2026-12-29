@@ -6,6 +6,10 @@ ninfer_add_test(ninfer_mistral5_dense_shares_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dense_shares.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_mistral5_embedding_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_embedding.cpp"
+  LIBRARIES ninfer_model_loading)
+
 ninfer_add_test(ninfer_mistral5_lora_loader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_loader.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
@@ -37,6 +41,11 @@ ninfer_add_test(ninfer_mistral5_dense_engine_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dense_engine_real.cpp"
   LIBRARIES ninfer_model_runtime ninfer::engine ninfer::json)
 set_tests_properties(ninfer_mistral5_dense_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_mistral5_embedding_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_embedding_real.cpp"
+  LIBRARIES ninfer_model_runtime ninfer::engine ninfer::json)
+set_tests_properties(ninfer_mistral5_embedding_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_mistral5_wide_decode_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_decode_real.cpp"

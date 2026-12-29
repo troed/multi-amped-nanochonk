@@ -2119,6 +2119,97 @@ void draft() {
     }
 }
 
+// Staged contiguous BF16 rows produce the same streams as the table lookup of embed(), bit for bit.
+template <class G>
+void embedding_rows() {
+    constexpr int hidden = G::hidden, vocab = 257;
+    std::mt19937 own(static_cast<std::uint32_t>(hidden));
+    Array<B> table(std::size_t(vocab) * hidden);
+    table.random(1.f, own);
+    for (int n : {1, 256, 257}) {
+        Array<int> ids(n);
+        for (int t = 0; t < n; ++t) {
+            ids[t] = std::uniform_int_distribution<int>(0, vocab - 1)(own);
+        }
+        ids.upload();
+        Array<B> rows(std::size_t(n) * hidden);
+        for (int t = 0; t < n; ++t) {
+            std::memcpy(&rows[t * hidden], &table[ids[t] * hidden], hidden * sizeof(B));
+        }
+        rows.upload();
+        Array<float> expected(std::size_t(n) * 3 * hidden), actual(std::size_t(n) * 3 * hidden);
+        k::embed<G>(ids.p(), table.p(), expected.p(), n, nullptr);
+        k::embed_rows<G>(rows.p(), actual.p(), n, nullptr);
+        expected.load();
+        actual.load();
+        expect(std::memcmp(expected.host.data(), actual.host.data(),
+                           expected.host.size() * sizeof(float)) == 0,
+               std::string(G::name) + " embed_rows: n=" + std::to_string(n) +
+                   " differs from embed");
+    }
+}
+
+// draft_input_rows() normalizes staged contiguous rows as draft_input()'s ids lookup does, bit for
+// bit, for one row and for a chunk starting at a nonzero row.
+template <class G>
+void draft_rows() {
+    constexpr int hidden = G::hidden;
+    std::mt19937 own(static_cast<std::uint32_t>(hidden + 1));
+    Array<B> norm_e(hidden), norm_h(hidden);
+    norm_e.random(.5f, own);
+    norm_h.random(.5f, own);
+    {
+        Array<B> prior(hidden), current(hidden), row(hidden), expected(2 * hidden), actual(2 * hidden);
+        Array<int> ids(1);
+        prior.random(1.f, own);
+        current.random(1.f, own);
+        row.random(1.f, own);
+        ids[0] = 0;
+        ids.upload();
+        k::draft_input<G>(ids.p(), row.p(), prior.p(), current.p(), norm_e.p(), norm_h.p(),
+                          expected.p(), 1, nullptr);
+        k::draft_input_rows<G>(row.p(), prior.p(), current.p(), norm_e.p(), norm_h.p(), actual.p(), 1,
+                               nullptr);
+        expected.load();
+        actual.load();
+        expect(std::memcmp(expected.host.data(), actual.host.data(),
+                           expected.host.size() * sizeof(B)) == 0,
+               std::string(G::name) + " draft_input_rows: n=1 differs from draft_input");
+    }
+    {
+        constexpr int start = 3, n = 5, total = start + n, vocab = 11;
+        Array<int> ids(total);
+        Array<B> table(std::size_t(vocab) * hidden);
+        table.random(1.f, own);
+        for (int t = 0; t < total; ++t) {
+            ids[t] = std::uniform_int_distribution<int>(0, vocab - 1)(own);
+        }
+        ids.upload();
+        Array<B> prior(hidden), current(std::size_t(total) * hidden),
+            full(std::size_t(2 * total) * hidden), chunk(std::size_t(2 * n) * hidden),
+            rows(std::size_t(n) * hidden);
+        prior.random(1.f, own);
+        current.random(1.f, own);
+        k::draft_input<G>(ids.p(), table.p(), prior.p(), current.p(), norm_e.p(), norm_h.p(),
+                          full.p(), total, nullptr);
+        for (int t = 0; t < n; ++t) {
+            std::memcpy(&rows[t * hidden], &table[ids[start + t] * hidden], hidden * sizeof(B));
+        }
+        rows.upload();
+        const B* current_chunk = current.p() + std::size_t(start) * hidden;
+        const B* prior_chunk   = current.p() + std::size_t(start - 1) * hidden;
+        k::draft_input_rows<G>(rows.p(), prior_chunk, current_chunk, norm_e.p(), norm_h.p(), chunk.p(),
+                               n, nullptr);
+        full.load();
+        chunk.load();
+        const std::size_t offset = std::size_t(2 * start) * hidden;
+        expect(std::memcmp(full.host.data() + offset, chunk.host.data(),
+                           chunk.host.size() * sizeof(B)) == 0,
+               std::string(G::name) +
+                   " draft_input_rows: nonzero chunk differs from draft_input");
+    }
+}
+
 void pixtral() {
     constexpr int w = 6, n = 4 * w, h = 2048;
     Array<B> x(n * h), update(n * h), norm(h), normalized(n * h), merged(n * h);
@@ -2368,8 +2459,14 @@ int main() {
         single_expert_scales();
         geometry<Nano>(true);
         geometry<Flash>(false);
+        embedding_rows<Nano>();
+        embedding_rows<Flash>();
+        draft_rows<Nano>();
+        draft_rows<Flash>();
         pixtral();
-        std::cout << "Mistral 5 wide residual, GDP, MoE, DSA, MTP and Pixtral passed\n";
+        std::cout
+            << "Mistral 5 wide residual, GDP, MoE, DSA, MTP, embed_rows, draft_input_rows and "
+               "Pixtral passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

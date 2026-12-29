@@ -119,6 +119,23 @@ int test_cli_contract() {
                        "optimized proposal head");
     failures += expect(parsed.device == 1 && parsed.cuda_graph_mode == ninfer::CudaGraphMode::Off,
                        "device and graph settings");
+    for (const auto& [name, residency] :
+         std::vector<std::pair<std::string, ninfer::EmbeddingResidency>>{
+             {"auto", ninfer::EmbeddingResidency::Auto},
+             {"device", ninfer::EmbeddingResidency::Device},
+             {"host", ninfer::EmbeddingResidency::Host},
+             {"file", ninfer::EmbeddingResidency::File}}) {
+        const auto embedding = parse_for_test(
+            {"ninfer_bench", "--weights", "model.ninfer", "--embedding-residency", name});
+        failures += expect(embedding.embedding_residency == residency,
+                           "benchmark embedding residency " + name);
+    }
+    failures += expect_throws<std::invalid_argument>(
+        [] {
+            (void)parse_for_test(
+                {"ninfer_bench", "--weights", "model.ninfer", "--embedding-residency", "disk"});
+        },
+        "unsupported benchmark embedding residency");
     failures += expect(parsed.profile_measured, "profile-measured flag");
     failures +=
         expect(parsed.output == qb::OutputFormat::Json && parsed.output_file == "report.json",

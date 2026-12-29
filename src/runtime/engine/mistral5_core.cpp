@@ -14,9 +14,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 
 namespace ninfer::runtime {
@@ -63,6 +66,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     if (options.prefill_stall_budget_ms != 0) {
         throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
+    }
+    if (options.embedding_residency == EmbeddingResidency::Auto) {
+        throw std::invalid_argument(
+            "Mistral 5 embedding residency must be device, host or file; auto is resolved before "
+            "loading");
     }
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
         throw std::invalid_argument("Mistral 5 runs on one GPU, or divides its routed experts "
@@ -161,7 +169,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "a profile for --expert-placement hot");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    auto owned = std::make_shared<artifact::Reader>(
+        options.artifact_path, std::span<const std::filesystem::path>{}, weight_values(options));
+    const artifact::Reader& reader = *owned;
     inspect.complete();
     const auto& proposal = reader.directory().component("text").proposal;
     const bool draft_head =
@@ -174,7 +184,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     const bool stream_vision =
         options.enable_vision && options.vision_residency == VisionResidency::Overlay;
-    const bool host_embedding = options.embedding_residency == EmbeddingResidency::Host;
+    const EmbeddingResidency embedding_residency = options.embedding_residency;
     // Dense tensor parallelism's shares: --tensor-split, or each rank's copy bandwidth.
     std::vector<double> dense_split;
     if (options.tensor_parallel) {
@@ -209,7 +219,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             }
             const auto dense_bytes = models::mistral5::dense_weight_bytes(
                 reader, shares, mtp, draft_head, options.enable_vision, stream_vision,
-                host_embedding);
+                embedding_residency);
             auto free = rank_free_bytes(device);
             for (std::size_t r = 0; r < free.size(); ++r) {
                 free[r] = free[r] > dense_bytes.at(r) ? free[r] - dense_bytes.at(r) : 0;
@@ -220,7 +230,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                     if (name.starts_with("vision/")) { return options.enable_vision && !stream_vision; }
                     if (name.starts_with("mtp/")) { return mtp; }
                     return name.starts_with("text/") &&
-                           !(host_embedding && name == "text/tok_embeddings/weight");
+                           !(embedding_residency != EmbeddingResidency::Device &&
+                             name == "text/tok_embeddings/weight");
                 },
                 [](std::string_view name) {
                     return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
@@ -243,10 +254,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                        .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
                        .locked_after_bytes = hybrid.expert_fxs ? std::optional<std::uint64_t>{0}
                                                                 : hybrid.locked_bytes},
-                      mtp, draft_head, options.enable_vision, stream_vision, host_embedding,
+                      mtp, draft_head, options.enable_vision, stream_vision, embedding_residency,
                       device, &options.startup_observer, split, counts, dense_split,
                       hybrid.routing_profile, options.expert_cache_bytes, options.max_context,
-                      hybrid.expert_fxs);
+                      hybrid.expert_fxs, owned);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a

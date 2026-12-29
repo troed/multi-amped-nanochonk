@@ -3,6 +3,7 @@
 // attention's index selects:
 //   NINFER_MISTRAL5_ARTIFACT  a .ninfer of the family
 //   NINFER_MISTRAL5_EXPERTS   host or disk places the routed experts
+//   NINFER_MISTRAL5_EMBEDDING device (the default), host or file places the token embedding
 #include "core/device.h"
 #include "models/mistral5/executor.h"
 #include "models/mistral5/weights.h"
@@ -22,9 +23,13 @@ int main() {
     }
     DeviceContext device(0);
     device.bind_to_current_thread();
-    const artifact::Reader reader(artifact_path);
+    const auto embedding = test::embedding_residency_from_env();
+    auto reader          = std::make_shared<artifact::Reader>(artifact_path);
     auto model = test::load_mistral5(reader, artifact_path,
-                                     test::experts_from_env("NINFER_MISTRAL5_EXPERTS"), device);
+                                     test::experts_from_env("NINFER_MISTRAL5_EXPERTS"), embedding,
+                                     device);
+    std::cout << "Mistral 5 shared prompt pass embedding "
+              << test::embedding_residency_name(embedding) << '\n';
     const auto domain           = std::int32_t(model->resources().public_token_count);
     const std::uint32_t history = models::mistral5::index_top + 100;
     models::mistral5::Options options;

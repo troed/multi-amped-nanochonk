@@ -6,6 +6,7 @@
 //   NINFER_MISTRAL5_ARTIFACT            a .ninfer of the family
 //   NINFER_MISTRAL5_DENSE_DEVICES       comma-separated device ids (default 0,1)
 //   NINFER_MISTRAL5_EXPERTS             device, host or disk places the routed experts (default disk)
+//   NINFER_MISTRAL5_EMBEDDING           device (default), host or file places the token embedding
 //   NINFER_MISTRAL5_MTP                 "0" skips the MTP block (loaded by default)
 //   NINFER_MISTRAL5_LORA                optional, a LoRA adapter of the artifact
 //   NINFER_MISTRAL5_IMAGE               optional, an image file for the vision checks
@@ -21,6 +22,7 @@
 #include "models/mistral5/shares.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "real_load.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -136,14 +138,16 @@ int main() {
 
     DeviceContext device(ids);
     device.bind_to_current_thread();
-    const artifact::Reader reader(artifact_path);
+    const auto embedding = test::embedding_residency_from_env();
+    auto reader          = std::make_shared<artifact::Reader>(artifact_path);
     const std::vector<double> dense_split(ids.size(), 1.0);
     const std::vector<double> expert_split =
         place == ExpertResidency::Device ? std::vector<double>(ids.size(), 1.0)
                                          : std::vector<double>{};
-    auto model = mistral5::load(reader, artifact_path, place, {}, load_mtp, /*draft_head*/ false,
-                                train_vision, stream_vision, /*host_embedding*/ false, device,
-                                nullptr, expert_split, {}, dense_split);
+    auto model = mistral5::load(*reader, artifact_path, place, {}, load_mtp, /*draft_head*/ false,
+                                train_vision, stream_vision, embedding, device, nullptr,
+                                expert_split, {}, dense_split, {}, {}, 0, false,
+                                std::shared_ptr<const artifact::Reader>(reader));
     if (!model) {
         std::cerr << "FAIL Mistral 5 dense lifecycle did not load\n";
         return 1;
@@ -171,6 +175,7 @@ int main() {
               << (place == ExpertResidency::Disk ? "disk"
                   : place == ExpertResidency::Host ? "host"
                                                    : "device")
+              << ", embedding " << test::embedding_residency_name(embedding)
               << ", mtp " << (has_mtp ? "on" : "off") << ", lora " << (lora ? "on" : "off")
               << ", vision " << (train_vision ? (stream_vision ? "streamed" : "resident") : "off")
               << '\n';
@@ -833,22 +838,25 @@ int main() {
             const auto prompt = frontend.prepare(std::move(input));
             const auto& data  = qwen::PreparedPromptAccess::view(prompt);
             expect(data.vision_items.size() == 1, "vision prompt carries one image item");
-            const auto ids = std::span<const std::int32_t>(data.token_ids);
-            expect(!ids.empty() && ids.size() <= 2048, "vision prompt fits the executor context");
+            const auto prompt_ids = std::span<const std::int32_t>(data.token_ids);
+            expect(!prompt_ids.empty() && prompt_ids.size() <= 2048,
+                   "vision prompt fits the executor context");
             dense.reset(0);
             whole.reset(0);
             dense.set_media(0, data);
             whole.set_media(0, data);
             const auto feed = [&](mistral5::Executor& executor) {
-                for (std::size_t at = 0; at < ids.size(); at += 64) {
-                    const auto part = ids.subspan(at, std::min<std::size_t>(64, ids.size() - at));
-                    const bool last = at + part.size() == ids.size();
+                for (std::size_t at = 0; at < prompt_ids.size(); at += 64) {
+                    const auto part =
+                        prompt_ids.subspan(at, std::min<std::size_t>(64, prompt_ids.size() - at));
+                    const bool last = at + part.size() == prompt_ids.size();
                     executor.forward(0, part, last ? 1 : 0);
                 }
             };
             feed(dense);
             feed(whole);
-            expect(dense.position(0) == ids.size() && whole.position(0) == ids.size(),
+            expect(dense.position(0) == prompt_ids.size() &&
+                       whole.position(0) == prompt_ids.size(),
                    "vision prompt leaves both executors at the prompt's end");
             const auto prompt_dense = host_logits(dense, 1);
             const auto prompt_whole = host_logits(whole, 1);

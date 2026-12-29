@@ -1,6 +1,7 @@
 // Mistral 5 Nano's branched passes and its second sequence on a real artifact (skipped without one):
 //   NINFER_MISTRAL5_ARTIFACT  a .ninfer of the family
 //   NINFER_MISTRAL5_EXPERTS   device (the default), host or disk places the routed experts
+//   NINFER_MISTRAL5_EMBEDDING device (the default), host or file places the token embedding
 // A branch pass reads several continuations of one state in one pass, each seeing none of the
 // others (label reads, CausalScoring). The prompt route's rounding depends on a pass's width, so a
 // branch is compared with a pass of the same shape, bit for bit: alone, it reads as a plain chunk
@@ -95,9 +96,13 @@ int main() {
     }
     DeviceContext device(0);
     device.bind_to_current_thread();
-    const artifact::Reader reader(artifact_path);
+    const auto embedding = test::embedding_residency_from_env();
+    auto reader          = std::make_shared<artifact::Reader>(artifact_path);
     auto model = test::load_mistral5(reader, artifact_path,
-                                     test::experts_from_env("NINFER_MISTRAL5_EXPERTS"), device);
+                                     test::experts_from_env("NINFER_MISTRAL5_EXPERTS"), embedding,
+                                     device);
+    std::cout << "Mistral 5 branches embedding " << test::embedding_residency_name(embedding)
+              << '\n';
     const auto domain = std::int32_t(model->resources().public_token_count);
     mistral5::Options options;
     options.max_context   = 4096;

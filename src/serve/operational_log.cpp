@@ -482,6 +482,25 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 
+std::string render_embedding_residency(ninfer::EmbeddingResidency residency,
+                                       std::size_t staging_bytes) {
+    switch (residency) {
+    case ninfer::EmbeddingResidency::Host:
+        return "embedding | pinned host memory, read in place";
+    case ninfer::EmbeddingResidency::File: {
+        std::string line = "embedding | artifact file rows, staged in bounded memory";
+        if (staging_bytes != 0) {
+            line += " (" + product::format_pretty_bytes(staging_bytes) + " pinned staging)";
+        }
+        return line;
+    }
+    case ninfer::EmbeddingResidency::Device:
+    case ninfer::EmbeddingResidency::Auto:
+        break;
+    }
+    return {};
+}
+
 OperationalLog::OperationalLog(std::shared_ptr<spdlog::logger> logger)
     : logger_(std::move(logger)) {}
 
@@ -650,8 +669,10 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     for (const ninfer::DeviceMemorySummary& stage : memory.devices) {
         logger_->info("{}", device_memory_line(stage));
     }
-    if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
-        logger_->info("embedding | pinned host memory, read in place");
+    if (const std::string embedding =
+            render_embedding_residency(engine.embedding_residency, memory.embedding_staging_bytes);
+        !embedding.empty()) {
+        logger_->info("{}", embedding);
     }
     if (memory.kv_host_tier_pages != 0) {
         logger_->info("KV host tier | last {} pages ({} tokens) in {} of pinned host memory, read "

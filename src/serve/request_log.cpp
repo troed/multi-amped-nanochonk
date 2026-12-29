@@ -333,6 +333,20 @@ Json arena_json(const ninfer::ArenaMemorySummary& arena) {
                 {"peak_used_bytes", arena.peak_used_bytes}};
 }
 
+const char* embedding_residency_name(ninfer::EmbeddingResidency residency) {
+    switch (residency) {
+    case ninfer::EmbeddingResidency::Device:
+        return "device";
+    case ninfer::EmbeddingResidency::Host:
+        return "host";
+    case ninfer::EmbeddingResidency::File:
+        return "file";
+    case ninfer::EmbeddingResidency::Auto:
+        return "auto";
+    }
+    return "unknown";
+}
+
 const char* vision_residency_name(ninfer::VisionResidency residency) {
     switch (residency) {
     case ninfer::VisionResidency::Resident:
@@ -832,8 +846,7 @@ std::string format_server_start_json(
         {"lm_head_q6", engine_options.lm_head_q6},
         {"embedding_q4", engine_options.embedding_q4},
         {"embedding_q6", engine_options.embedding_q6},
-        {"embedding_residency",
-         engine_options.embedding_residency == EmbeddingResidency::Host ? "host" : "device"},
+        {"embedding_residency", embedding_residency_name(engine_options.embedding_residency)},
         {"mtp_experts_q4", engine_options.mtp_experts_q4},
         {"gdn_state_fp16", engine_options.gdn_state_fp16},
         {"rope_yarn", engine_options.rope_yarn},
@@ -939,6 +952,7 @@ std::string format_server_start_json(
         Json{{"weights", arena_json(memory.weights)},
              {"sequence", arena_json(memory.sequence)},
              {"workspace", arena_json(memory.workspace)},
+             {"embedding_staging_bytes", memory.embedding_staging_bytes},
              {"vision_workspace", vision_workspace_json(memory.vision_workspace)},
              {"minimum_runtime_reservation_bytes", memory.minimum_runtime_reservation_bytes},
              {"kv_capacity_increment_bytes", memory.kv_capacity_increment_bytes},

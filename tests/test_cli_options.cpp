@@ -423,8 +423,12 @@ int run_tests() {
                               ninfer::EmbeddingResidency::Auto &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                  "--embedding-residency", "host"})
-                                  .embedding_residency == ninfer::EmbeddingResidency::Host,
-                      "CLI did not leave the embedding's place to the Engine or keep a host one");
+                                  .embedding_residency == ninfer::EmbeddingResidency::Host &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--embedding-residency", "file"})
+                                  .embedding_residency == ninfer::EmbeddingResidency::File,
+                      "CLI did not leave the embedding's place to the Engine or keep a chosen "
+                      "residency");
     failures += check(rejects([] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                        "--embedding-residency", "disk"});

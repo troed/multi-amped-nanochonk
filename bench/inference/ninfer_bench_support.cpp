@@ -329,8 +329,8 @@ std::string usage_text(std::string_view program) {
         << "  --expert-token-alpha        normalize by trained top-k (Qwen MoE)\n"
         << "  --expert-residency <device|host|disk>  routed MoE experts on the GPU (default), in "
            "pinned host memory, or in the artifact files\n"
-        << "  --embedding-residency <device|host>  token embedding on the GPU (default) or in "
-           "mapped pinned host memory\n"
+        << "  --embedding-residency <auto|device|host|file>  token embedding on the GPU (default), "
+           "in mapped pinned host memory, in artifact files (Mistral 5 Nano only), or auto\n"
         << "  --expert-cache-mib <N|auto> persistent device expert cache (default: auto)\n"
         << "  --expert-dma-share <F|auto> host or disk experts: the GPU's share of a decode "
            "call's\n"
@@ -447,12 +447,17 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
             }
         } else if (arg == "--embedding-residency") {
             const std::string residency = value("--embedding-residency");
-            if (residency == "device") {
+            if (residency == "auto") {
+                options.embedding_residency = EmbeddingResidency::Auto;
+            } else if (residency == "device") {
                 options.embedding_residency = EmbeddingResidency::Device;
             } else if (residency == "host") {
                 options.embedding_residency = EmbeddingResidency::Host;
+            } else if (residency == "file") {
+                options.embedding_residency = EmbeddingResidency::File;
             } else {
-                throw std::invalid_argument("--embedding-residency must be device or host");
+                throw std::invalid_argument(
+                    "--embedding-residency must be auto, device, host or file");
             }
         } else if (arg == "--expert-cache-mib") {
             const std::string mib = value("--expert-cache-mib");
@@ -766,7 +771,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " fast_prefill_kernel=" << (env.fast_prefill_kernel ? "on" : "off")
         << " kv_cache=" << kv_cache_name(env.kv_cache)
         << " experts=" << expert_residency_name(env.expert_residency)
-        << " embedding=" << (env.embedding_residency == EmbeddingResidency::Host ? "host" : "device")
+        << " embedding=" << embedding_residency_name(env.embedding_residency)
         << " spec=" << product::speculative_backend_name(env.speculative.backend)
         << " draft_tokens=" << env.speculative.draft_tokens
         << " ngram_draft_tokens=" << env.speculative.ngram_draft_tokens
@@ -893,7 +898,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
         << "    \"expert_residency\": \"" << expert_residency_name(env.expert_residency) << "\",\n"
         << "    \"embedding_residency\": \""
-        << (env.embedding_residency == EmbeddingResidency::Host ? "host" : "device") << "\",\n"
+        << embedding_residency_name(env.embedding_residency) << "\",\n"
         << "    \"expert_cache_bytes\": " << env.memory.expert_cache_bytes << ",\n"
         << "    \"expert_routes\": " << env.experts.routes << ",\n"
         << "    \"expert_hits\": " << env.experts.hits << ",\n"
@@ -1082,6 +1087,16 @@ std::string expert_residency_name(ExpertResidency residency) {
     case ExpertResidency::Device: return "device";
     case ExpertResidency::Host: return "host";
     case ExpertResidency::Disk: return "disk";
+    }
+    return "unknown";
+}
+
+std::string embedding_residency_name(EmbeddingResidency residency) {
+    switch (residency) {
+    case EmbeddingResidency::Auto: return "auto";
+    case EmbeddingResidency::Device: return "device";
+    case EmbeddingResidency::Host: return "host";
+    case EmbeddingResidency::File: return "file";
     }
     return "unknown";
 }

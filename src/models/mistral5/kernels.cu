@@ -49,13 +49,10 @@ __device__ __forceinline__ float4 quad(const B* x, int i) {
     return {a.x, a.y, b.x, b.y};
 }
 
-// Both readers of the token embedding load a row before they use any of it, since the table may be
-// in host memory (Residency::Mapped).
+// One token's stream layout: four values a thread, kTurns turns a stream, three streams.
 template <class G>
-__global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
+__device__ __forceinline__ void embed_row(const B* row, float* residual, int t) {
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
-    const int t  = blockIdx.x;
-    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids[t]) * hidden;
     float4 x[turns];
 #pragma unroll
     for (int j = 0; j < turns; ++j) { x[j] = quad(row, j * T + threadIdx.x); }
@@ -65,6 +62,23 @@ __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) 
 #pragma unroll
         for (int j = 0; j < turns; ++j) { out[(s * turns + j) * T] = x[j]; }
     }
+}
+
+// Each reader of the embedding loads a row before it uses any of it, since the table may be in host
+// memory (Residency::Mapped).
+template <class G>
+__global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
+    constexpr int hidden = G::hidden;
+    const int t  = blockIdx.x;
+    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids[t]) * hidden;
+    embed_row<G>(row, residual, t);
+}
+
+template <class G>
+__global__ void embed_rows_kernel(const B* rows, float* residual) {
+    constexpr int hidden = G::hidden;
+    const int t = blockIdx.x;
+    embed_row<G>(rows + std::int64_t(t) * hidden, residual, t);
 }
 
 // One read of a token's streams `v` (Read).
@@ -760,6 +774,13 @@ void draft_input(const int* ids, Weight embedding, const B* prior, const B* curr
 }
 
 template <class G>
+void draft_input_rows(const B* rows, const B* prior, const B* current, Weight norm_e, Weight norm_h,
+                      B* paired, int n, cudaStream_t stream) {
+    // pair_kernel's null `ids` reads row t of `embedding`: the staged rows in token order.
+    draft_input<G>(nullptr, rows, prior, current, norm_e, norm_h, paired, n, stream);
+}
+
+template <class G>
 void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream) {
     store<G>(a, cache, position, n, 5, -1, stream);
     CUDA_CHECK(cudaGetLastError());
@@ -775,6 +796,12 @@ void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* su
 template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream) {
     embed_kernel<G><<<n, G::threads, 0, stream>>>(tokens, embedding, streams);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void embed_rows(const B* rows, float* streams, int n, cudaStream_t stream) {
+    embed_rows_kernel<G><<<n, G::threads, 0, stream>>>(rows, streams);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1230,10 +1257,13 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
 #define NINFER_MISTRAL5_KERNELS(G)                                                                \
     template void draft_input<G>(const int*, Weight, const B*, const B*, Weight, Weight, B*, int, \
                                  cudaStream_t);                                                   \
+    template void draft_input_rows<G>(const B*, const B*, const B*, Weight, Weight, B*, int,      \
+                                      cudaStream_t);                                              \
     template void draft_cache<G>(Attention, void*, const int*, int, cudaStream_t);                \
     template void residual_norm<G>(const B*, const B*, const B*, Weight, B*, B*, int,             \
                                    cudaStream_t);                                                 \
     template void embed<G>(const int*, Weight, float*, int, cudaStream_t);                        \
+    template void embed_rows<G>(const B*, float*, int, cudaStream_t);                             \
     template void connect<G>(float*, const Write&, std::initializer_list<Read>, int,               \
                              cudaStream_t);                                                       \
     template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \

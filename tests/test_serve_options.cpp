@@ -53,6 +53,14 @@ int launch_configuration_tests() {
         failures += check(parse({"ninfer-serve", "model.ninfer"}).kv_cache_automatic,
                           "serving without --kv-dtype did not leave the storage to the Engine");
     }
+    {
+        const auto embedding_config = write("embedding.ini", "model = from-file.ninfer\n"
+                                                             "embedding-residency = file\n");
+        failures += check(
+            parse({"ninfer-serve", "--config", embedding_config}).embedding_residency ==
+                ninfer::EmbeddingResidency::File,
+            "a configuration file's embedding-residency = file did not reach the server");
+    }
     const std::string base = write("base.ini", "model = from-file.ninfer\n"
                                                "host = 0.0.0.0\n"
                                                "port = 9000\n"
@@ -325,7 +333,9 @@ int main() {
                                   .embedding_residency == ninfer::EmbeddingResidency::Host &&
                           parse({"ninfer-serve", "model.ninfer", "--embedding-residency",
                                  "device"})
-                                  .embedding_residency == ninfer::EmbeddingResidency::Device,
+                                  .embedding_residency == ninfer::EmbeddingResidency::Device &&
+                          parse({"ninfer-serve", "model.ninfer", "--embedding-residency", "file"})
+                                  .embedding_residency == ninfer::EmbeddingResidency::File,
                       "server did not default the embedding to auto or keep a chosen residency");
     {
         bool rejected = false;

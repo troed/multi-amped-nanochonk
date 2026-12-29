@@ -280,11 +280,15 @@ std::string serve_usage_text(const char* argv0) {
            std::string(product::kInvariantAttentionHelp) +
            "  --expert-residency device|host|disk  MoE experts on GPU (default), in pinned\n"
            "                                host memory, or in artifact files\n"
-           "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
-           "                                pinned host memory, read in place; auto (default):\n"
-           "                                host where the hybrid cache sizes the KV pool from\n"
-           "                                free memory, nothing drafts and the table is\n"
-           "                                untied, on Linux\n"
+           "  --embedding-residency auto|device|host|file\n"
+           "                                token embedding on GPU, in mapped pinned host\n"
+           "                                memory read in place, or (Mistral 5 Nano only)\n"
+           "                                in artifact files read through staging; auto\n"
+           "                                (default): file beside Mistral 5 Nano's host or\n"
+           "                                disk experts without MTP and with a single-file\n"
+           "                                mapping, host for MTP or fallback; Qwen3.5:\n"
+           "                                host where the hybrid cache sizes the KV pool\n"
+           "                                from free memory, nothing drafts, untied, Linux\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma, Flint and DeepSeek-V4.1 allow 0 (layer\n"
            "                                banks only).\n"
@@ -1891,8 +1895,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 options.embedding_residency = EmbeddingResidency::Device;
             } else if (residency == "host") {
                 options.embedding_residency = EmbeddingResidency::Host;
+            } else if (residency == "file") {
+                options.embedding_residency = EmbeddingResidency::File;
             } else {
-                throw std::invalid_argument("--embedding-residency must be auto, device or host");
+                throw std::invalid_argument(
+                    "--embedding-residency must be auto, device, host or file");
             }
             continue;
         }

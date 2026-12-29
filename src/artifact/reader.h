@@ -1,5 +1,6 @@
 #pragma once
 
+#include "artifact/file_io.h"
 #include "artifact/framing.h"
 #include "artifact/schema.h"
 #include "core/weight_view.h"
@@ -63,6 +64,10 @@ public:
     void read_into(std::uint64_t offset, std::span<std::byte> destination) const;
     [[nodiscard]] std::vector<std::byte> read_range(std::uint64_t offset,
                                                     std::uint64_t bytes) const;
+    // Map a logical range when it is one contiguous segment of one file and mapping is available;
+    // otherwise return an empty range. Out-of-payload ranges throw like segments().
+    [[nodiscard]] MappedRange map_range(std::uint64_t offset, std::uint64_t bytes) const;
+    [[nodiscard]] bool can_map_range(std::uint64_t offset, std::uint64_t bytes) const noexcept;
     [[nodiscard]] std::vector<std::byte> read_object(ObjectHandle handle) const;
     [[nodiscard]] std::size_t read_upload(std::size_t file_index, std::uint64_t file_offset,
                                           std::span<std::byte> destination) const;

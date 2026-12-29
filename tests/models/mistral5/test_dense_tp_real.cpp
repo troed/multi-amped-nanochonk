@@ -3,12 +3,14 @@
 //   NINFER_MISTRAL5_ARTIFACT        a .ninfer of the family
 //   NINFER_MISTRAL5_DENSE_DEVICES   comma-separated device ids (default 0,1)
 //   NINFER_MISTRAL5_EXPERTS         device, host or disk places the routed experts (default disk)
+//   NINFER_MISTRAL5_EMBEDDING       device (default), host or file places the token embedding
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "dense_test_support.h"
 #include "models/mistral5/executor.h"
 #include "models/mistral5/model.h"
 #include "models/mistral5/shares.h"
+#include "real_load.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -75,14 +77,16 @@ int main() {
 
     DeviceContext device(ids);
     device.bind_to_current_thread();
-    const artifact::Reader reader(artifact_path);
+    const auto embedding = test::embedding_residency_from_env();
+    auto reader          = std::make_shared<artifact::Reader>(artifact_path);
     const std::vector<double> dense_split(ids.size(), 1.0);
     const std::vector<double> expert_split =
         place == ExpertResidency::Device ? std::vector<double>(ids.size(), 1.0)
                                          : std::vector<double>{};
-    auto model = mistral5::load(reader, artifact_path, place, {}, /*mtp*/ false, /*draft_head*/ false,
-                                /*vision*/ false, /*stream_vision*/ false, /*host_embedding*/ false,
-                                device, nullptr, expert_split, {}, dense_split);
+    auto model = mistral5::load(*reader, artifact_path, place, {}, /*mtp*/ false, /*draft_head*/ false,
+                                /*vision*/ false, /*stream_vision*/ false, embedding, device,
+                                nullptr, expert_split, {}, dense_split, {}, {}, 0, false,
+                                std::shared_ptr<const artifact::Reader>(reader));
     if (!model) {
         std::cerr << "FAIL Mistral 5 dense TP did not load\n";
         return 1;
@@ -95,7 +99,7 @@ int main() {
     std::cout << "Mistral 5 dense TP devices " << ids.size() << ", experts "
               << (place == ExpertResidency::Disk ? "disk"
                   : place == ExpertResidency::Host ? "host" : "device")
-              << '\n';
+              << ", embedding " << test::embedding_residency_name(embedding) << '\n';
     const auto domain = std::int32_t(model->resources().public_token_count);
 
     mistral5::Executor dense(*model, device, make_options(true, true));

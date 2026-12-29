@@ -26,7 +26,7 @@ is also rejected if it resolves to the model artifact.
 Add `--request-log-jsonl profiles/bench/run/server.requests.jsonl` to the startup command to write
 the log at that path.
 
-Every line is one `ninfer_serve_request_log` schema-v30 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-v31 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
 media-preprocessing wall/work, tokenizer (with `sampled_tokens`, the prompt tokens taken from
@@ -125,6 +125,8 @@ bytes, `total_bytes` as the whole archive's bytes, and `sampling_seed` as the ef
 request-domain separation for a request that named a session, otherwise `null`.
 
 For `server_start.memory`, `workspace.capacity_bytes` is the only physical workspace allocation.
+`embedding_staging_bytes` is the pinned host staging block of a file-backed token embedding (its
+device staging block is part of `workspace`); it is zero for other placements and families.
 When Vision is enabled, `vision_workspace` reports the `residency` (`resident`, `overlay` or `cpu`),
 the aggregate prompt and maximum-item token bounds plus encode peak and handoff layout/usage within
 that same allocation; these bytes must not be added to `workspace.capacity_bytes`. The field is

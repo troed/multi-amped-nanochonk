@@ -51,6 +51,9 @@ template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
 template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
+// The same streams from n contiguous BF16 rows [n][hidden] in token order.
+template <class G>
+void embed_rows(const B* rows, float* streams, int n, cudaStream_t stream);
 // The most directions a write removes (Directions::count): four for each of eight LoRA adapters.
 inline constexpr int write_directions = 32;
 // The LoRA directions a write removes from its update (lora.h). Row t belongs to sequence
@@ -218,6 +221,10 @@ struct Attention {
 template <class G>
 void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
                  Weight norm_h, B* paired, int n, cudaStream_t stream);
+// draft_input() from n contiguous BF16 rows [n][hidden] standing for the ids' table rows.
+template <class G>
+void draft_input_rows(const B* rows, const B* prior, const B* current, Weight norm_e, Weight norm_h,
+                      B* paired, int n, cudaStream_t stream);
 template <class G>
 void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream);
 template <class G>

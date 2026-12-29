@@ -80,6 +80,7 @@ int main() {
     engine_options.speculative                                     = options.speculative;
     engine_options.enable_vision                                   = options.enable_vision;
     engine_options.cuda_graph_mode                                 = options.cuda_graph_mode;
+    engine_options.embedding_residency                             = ninfer::EmbeddingResidency::File;
     engine_options.context_cache.device_state_slots                = 2;
     engine_options.context_cache.host_state_slots                  = 3;
     engine_options.context_cache.host_kv_capacity_bytes            = 64ULL << 20;
@@ -141,6 +142,7 @@ int main() {
     memory.planned_slack_bytes               = 100;
     memory.cuda_graph_allowance_bytes        = 600;
     memory.cuda_graph_measured_bytes         = 450;
+    memory.embedding_staging_bytes           = 1572864;
     memory.kv_payload_bytes                  = 400;
     memory.host_state_capacity_slots         = 3;
     memory.host_state_occupied_slots         = 1;
@@ -198,6 +200,42 @@ int main() {
     failures += check(server.at("server").at("reasoning_loop") == "conclude",
                       "server reasoning-loop guard missing");
     failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
+    failures += check(server.at("engine").at("embedding_residency") == "file",
+                      "file-backed embedding residency missing");
+    engine_options.embedding_residency = ninfer::EmbeddingResidency::Host;
+    const Json host_embedding_server  = Json::parse(format_server_start_json(
+        "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias", load,
+        memory, environment, std::uint64_t{123456}));
+    failures += check(host_embedding_server.at("engine").at("embedding_residency") == "host",
+                      "host embedding residency report name missing");
+    engine_options.embedding_residency = ninfer::EmbeddingResidency::Device;
+    const Json device_embedding_server = Json::parse(format_server_start_json(
+        "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias", load,
+        memory, environment, std::uint64_t{123456}));
+    failures += check(device_embedding_server.at("engine").at("embedding_residency") == "device",
+                      "device embedding residency report name missing");
+    engine_options.embedding_residency = ninfer::EmbeddingResidency::Auto;
+    const Json auto_embedding_server   = Json::parse(format_server_start_json(
+        "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias", load,
+        memory, environment, std::uint64_t{123456}));
+    failures += check(auto_embedding_server.at("engine").at("embedding_residency") == "auto",
+                      "unresolved Auto embedding residency did not report auto");
+    const std::string host_embedding_line =
+        render_embedding_residency(ninfer::EmbeddingResidency::Host, 0);
+    failures += check(host_embedding_line == "embedding | pinned host memory, read in place",
+                      "host embedding startup line missing or changed");
+    const std::string file_embedding_line =
+        render_embedding_residency(ninfer::EmbeddingResidency::File, 1572864);
+    failures += check(
+        file_embedding_line.find("embedding | artifact file rows, staged in bounded memory") == 0 &&
+            file_embedding_line.find("1.50 MiB pinned staging") != std::string::npos &&
+            file_embedding_line.find("cache") == std::string::npos,
+        "file embedding startup line missing, wrong or promises page-cache warmth");
+    failures +=
+        check(render_embedding_residency(ninfer::EmbeddingResidency::Device, 0).empty() &&
+                  render_embedding_residency(ninfer::EmbeddingResidency::Auto, 0).empty(),
+              "device or auto embedding printed a host or file startup line");
+    engine_options.embedding_residency = ninfer::EmbeddingResidency::File;
     options.kv_cache        = ninfer::KvCacheStorage::Nvfp4Group16;
     engine_options.kv_cache = options.kv_cache;
     memory.kv_cache         = options.kv_cache;
@@ -297,6 +335,8 @@ int main() {
                           server.at("memory").at("kv_capacity_headroom_bytes") == 0 &&
                           server.at("memory").at("planned_slack_bytes") == 100,
                       "adaptive KV memory ledger missing");
+    failures += check(server.at("memory").at("embedding_staging_bytes") == 1572864,
+                      "server_start memory does not report the pinned embedding staging bytes");
     failures += check(server.at("memory").at("host_state_capacity_slots") == 3 &&
                           server.at("memory").at("host_state_occupied_slots") == 1 &&
                           server.at("memory").at("host_state_image_bytes") == 195897344 &&

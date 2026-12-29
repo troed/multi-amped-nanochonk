@@ -18,9 +18,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#    ifdef __linux__
-#        include <sys/mman.h>
-#    endif
+#    include <sys/mman.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
 #endif
@@ -220,6 +218,12 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
     return total;
 }
 
+MappedRange InputFile::map_readonly(std::uint64_t offset, std::uint64_t bytes) const {
+    (void)offset;
+    (void)bytes;
+    return {};
+}
+
 #else
 
 InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::move(path)) {
@@ -297,6 +301,38 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
     } while (read < 0 && errno == EINTR);
     if (read < 0) { fail(path_, "direct pread"); }
     return static_cast<std::size_t>(read);
+}
+
+MappedRange InputFile::map_readonly(std::uint64_t offset, std::uint64_t bytes) const {
+    if (!bytes || offset > bytes_ || bytes > bytes_ - offset) { return {}; }
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0) { return {}; }
+    const auto alignment   = static_cast<std::uint64_t>(page);
+    const auto base_offset = offset - offset % alignment;
+    const auto delta       = offset - base_offset;
+    if (delta > std::numeric_limits<std::uint64_t>::max() - bytes) { return {}; }
+    const auto length = delta + bytes;
+    if (base_offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) ||
+        length > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return {};
+    }
+    void* base = ::mmap(nullptr, static_cast<std::size_t>(length), PROT_READ, MAP_PRIVATE, fd_,
+                        static_cast<off_t>(base_offset));
+    if (base == MAP_FAILED) { return {}; }
+#ifdef MADV_RANDOM
+    (void)::madvise(base, static_cast<std::size_t>(length), MADV_RANDOM);
+#endif
+    const auto* start = static_cast<const std::byte*>(base) + delta;
+    std::shared_ptr<const std::byte> data;
+    try {
+        data = std::shared_ptr<const std::byte>(start, [base, length](const std::byte*) {
+            (void)::munmap(base, static_cast<std::size_t>(length));
+        });
+    } catch (...) {
+        (void)::munmap(base, static_cast<std::size_t>(length));
+        throw;
+    }
+    return MappedRange{std::move(data), bytes};
 }
 
 #endif

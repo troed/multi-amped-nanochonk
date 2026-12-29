@@ -19,7 +19,9 @@ namespace ninfer::artifact {
 // Registered: Host bytes registered separately for DMA, with the same object/view lifetime.
 // Mapped: the object lives only in a page-locked Host block mapped into the primary device's
 // address space; its view addresses that mapping, so device kernels read the bytes in place.
-enum class Residency { Device, Host, Values, Pinned, PinnedOrFiles, Registered, Mapped };
+// File: the object stays in the artifact's files with no placement or materialized bytes in the
+// plan; a model that reads it maps or reads its ranges itself.
+enum class Residency { Device, Host, Values, Pinned, PinnedOrFiles, Registered, Mapped, File };
 
 struct ParameterReference {
     std::string name;

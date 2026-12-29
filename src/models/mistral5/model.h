@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/weight.h"
+#include "models/mistral5/embedding.h"
 #include "models/mistral5/shares.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
@@ -27,6 +28,8 @@ struct Model {
     ExpertResidency placement{};
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
+    // File-backed token table when loaded with EmbeddingResidency::File; `embedding` stays null.
+    std::optional<FileEmbedding> file_embedding;
     Matrix head{};
     // Flash's geometry (weights.h), Nano's otherwise.
     bool flash = false;
@@ -88,7 +91,7 @@ struct Model {
     int target_attention = 0;
     // Device-resident materialized non-expert weight bytes assigned to each rank, matching
     // dense_weight_bytes for the load's flags: excludes routed expert banks and weights left in
-    // host-mapped, pinned or files residency.
+    // off-device host-mapped, pinned or file residency.
     std::vector<std::uint64_t> rank_bytes;
     std::vector<Weight> norm_shares{}, readout_shares{};
 
@@ -121,24 +124,27 @@ bool dense_parallel_devices_compatible(const DeviceContext& device, std::string*
 // Device-resident materialized bytes of non-expert weights on each rank for the given shares
 // under the same optional component flags as load: rank 0's whole target layers and head, plus
 // the MTP block, draft head and vision tower when those flags enable them (streamed vision block
-// matrices and a host-mapped embedding stay off the device and are excluded), beside every
-// rank's replicated weights and divided pieces. Routed expert banks are excluded.
-std::vector<std::uint64_t> dense_weight_bytes(const artifact::Reader& reader,
-                                              std::span<const TensorShare> shares,
-                                              bool mtp = false, bool draft_head = false,
-                                              bool vision = false, bool stream_vision = false,
-                                              bool host_embedding = false);
+// matrices and an off-device embedding, host-mapped or file-backed, stay off the device and are
+// excluded), beside every rank's replicated weights and divided pieces. Routed expert banks are
+// excluded.
+std::vector<std::uint64_t> dense_weight_bytes(
+    const artifact::Reader& reader, std::span<const TensorShare> shares, bool mtp = false,
+    bool draft_head = false, bool vision = false, bool stream_vision = false,
+    EmbeddingResidency embedding = EmbeddingResidency::Device);
+// Loads the model. `embedding` must already be resolved (Device, Host or File); `reader_owner`
+// is required for File so the model can keep the artifact reader alive beside its FileEmbedding.
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
                             const artifact::MaterializeOptions& materialize, bool mtp,
-                            bool draft_head, bool vision, bool stream_vision, bool host_embedding,
-                            DeviceContext& device,
+                            bool draft_head, bool vision, bool stream_vision,
+                            EmbeddingResidency embedding, DeviceContext& device,
                             const StartupObserver* observer,
                             std::span<const double> expert_split = {},
                             const ExpertRouteCounts& expert_counts = {},
                             std::span<const double> dense_split     = {},
                             const std::filesystem::path& routing_profile = {},
                             std::optional<std::uint64_t> expert_cache_bytes = std::nullopt,
-                            std::uint32_t max_context = 0, bool expert_fxs = false);
+                            std::uint32_t max_context = 0, bool expert_fxs = false,
+                            std::shared_ptr<const artifact::Reader> reader_owner = {});
 
 } // namespace ninfer::models::mistral5

@@ -237,9 +237,13 @@ std::string usage_text(const char* argv0) {
            std::string(ninfer::product::kSteeringHelp) +
            "  --expert-residency device|host|disk  MoE experts on GPU (default), in pinned\n"
            "                                host memory, or in artifact files\n"
-           "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
-           "                                pinned host memory, read in place (default auto:\n"
-           "                                host beside Mistral 5 Nano's host or disk experts)\n"
+           "  --embedding-residency auto|device|host|file\n"
+           "                                token embedding on GPU, in mapped pinned host\n"
+           "                                memory read in place, or (Mistral 5 Nano only)\n"
+           "                                in artifact files read through staging\n"
+           "                                (default auto: file beside Mistral 5 Nano's host\n"
+           "                                or disk experts without MTP and mapping, host\n"
+           "                                otherwise)\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
@@ -620,8 +624,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 options.embedding_residency = ninfer::EmbeddingResidency::Device;
             } else if (residency == "host") {
                 options.embedding_residency = ninfer::EmbeddingResidency::Host;
+            } else if (residency == "file") {
+                options.embedding_residency = ninfer::EmbeddingResidency::File;
             } else {
-                throw std::invalid_argument("--embedding-residency must be auto, device or host");
+                throw std::invalid_argument(
+                    "--embedding-residency must be auto, device, host or file");
             }
         } else if (arg == "--expert-cache-mib") {
             const std::string mib = value(arg);

@@ -67,6 +67,8 @@ ParameterReference Binder::binding(std::string name, const Binding& binding, Sha
         } else if (residency == Residency::Host || residency == Residency::Registered) {
             (void)host_object(part.object);
             if (residency == Residency::Registered) { demands_[part.object.index].registered = true; }
+        } else if (residency == Residency::File) {
+            reader_.validate_object(part.object);
         }
     }
     return {std::move(name), std::move(shape), binding, residency};

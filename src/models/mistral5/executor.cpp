@@ -295,6 +295,21 @@ struct Core {
 
         ~Mark() { (void)cudaEventDestroy(event); }
     } forked, joined;
+    // File-backed token embedding staging (models/mistral5/embedding.h): rows gathered into a
+    // pinned host block and copied to a device block for embed_rows<G>. `embed_copy` records each
+    // host-to-device copy so the pinned block is not reused before that copy finishes.
+    static constexpr int kEmbedStageRows = 256;
+    std::unique_ptr<PinnedHostBuffer> embed_stage_host;
+    DeviceBuffer embed_stage_device;
+    Mark embed_copy;
+    bool embed_copy_recorded = false;
+    // File-backed MTP: propose() stages each draft token's row in row 0 of embed_stage_device;
+    // draft_token carries a device draft id to the host and draft_token_ready waits for that copy.
+    std::unique_ptr<PinnedHostBuffer> draft_token;
+    std::unique_ptr<Mark> draft_token_ready;
+    // True only inside DecodeGraphDefinition::capture(): embed_file_rows then launches embed_rows
+    // over the device staging block for pre-launch-staged rows instead of gathering from the host.
+    bool capturing_embed = false;
     // Dense tensor parallelism's stream fork and joins: rank 0's dense stream forks every peer's
     // dense stream and joins it back; state copies record a join event per peer.
     Mark dense_fork;
@@ -527,6 +542,13 @@ struct Core {
           growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
+        if (model.file_embedding) {
+            if (std::size_t(model.file_embedding->row_bytes) != std::size_t(hidden) * sizeof(B)) {
+                throw std::invalid_argument(
+                    "Mistral 5: file-backed token embedding row size differs from the model "
+                    "geometry");
+            }
+        }
         sealed_kv    = options.kv_form == KvForm::Index;
         context_rows = options.max_context;
         if (sealed_kv) {
@@ -736,6 +758,17 @@ struct Core {
         reserve(router, n * experts * sizeof(float));
         reserve(indices, n * routes * sizeof(int));
         reserve(weights, n * routes * sizeof(float));
+        if (model.file_embedding) {
+            const std::size_t row_bytes = std::size_t(hidden) * sizeof(B);
+            if (std::size_t(kEmbedStageRows) >
+                std::numeric_limits<std::size_t>::max() / row_bytes) {
+                throw std::overflow_error("Mistral 5: file embedding staging size overflows");
+            }
+            const std::size_t stage_bytes = std::size_t(kEmbedStageRows) * row_bytes;
+            embed_stage_host             = std::make_unique<PinnedHostBuffer>(stage_bytes);
+            reserve(embed_stage_device, stage_bytes);
+            memory.embedding_pinned_bytes = stage_bytes;
+        }
         if (options.max_context > index_top) {
             index_rows = kernels::index_rows(options.max_context, n);
             reserve(scores, kernels::index_workspace_bytes(options.max_context, index_rows));
@@ -796,7 +829,12 @@ struct Core {
             }
             head_space = std::make_unique<WorkspaceArena>(bytes);
             drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
-            memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
+            if (model.file_embedding) {
+                draft_token       = std::make_unique<PinnedHostBuffer>(sizeof(std::int32_t));
+                draft_token_ready = std::make_unique<Mark>();
+            }
+            memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes +
+                                   (draft_token ? draft_token->size() : 0);
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
@@ -1174,6 +1212,10 @@ struct Core {
     }
 
     ~Core() {
+        if (embed_copy_recorded) {
+            (void)cudaEventSynchronize(embed_copy.event);
+            embed_copy_recorded = false;
+        }
         if (growing || replicated()) { (void)ninfer::wait_for_stream(stream); }
         if (side.stream) {
             RankBinding bind(device, 0);
@@ -2672,14 +2714,68 @@ struct Core {
     }
 
     // Only the MTP block's keys, values and index keys survive a target pass.
-    // The target token at p pairs with the previous hidden state in cell p-1.
-    void advance_draft(Sequence& seq, const int* ids, const int* at, B* current, B* tmp, int n,
-                       bool image) {
+    // The target token at p pairs with the previous hidden state in cell p-1. `host_tokens` are
+    // the part's host token ids for a file-backed embedding; `stage_row_offset` is the part's
+    // offset in the device token buffer (and in the graph's staged embedding rows).
+    void advance_draft(Sequence& seq, Tokens host_tokens, std::size_t stage_row_offset,
+                       const int* at, B* current, B* tmp, int n, bool image) {
         auto& d     = *model.mtp;
         auto& l     = d.layer;
         auto* prior = last_hidden(seq);
-        kernels::draft_input<G>(image ? nullptr : ids, image ? image_input.p : model.embedding, prior,
-                             current, d.norm_e, d.norm_h, tmp, n, stream);
+        if (!model.file_embedding) {
+            kernels::draft_input<G>(
+                image ? nullptr : static_cast<const int*>(tokens.p) + stage_row_offset,
+                image ? image_input.p : model.embedding, prior, current, d.norm_e, d.norm_h, tmp,
+                n, stream);
+        } else if (image) {
+            if (n < 0) {
+                throw std::invalid_argument("Mistral 5: invalid file embedding token count");
+            }
+            for (int start = 0; start < n; start += kEmbedStageRows) {
+                const int count = std::min(kEmbedStageRows, n - start);
+                kernels::draft_input_rows<G>(
+                    static_cast<const B*>(image_input.p) + std::size_t(start) * hidden,
+                    start ? current + std::size_t(start - 1) * hidden : prior,
+                    current + std::size_t(start) * hidden, d.norm_e, d.norm_h,
+                    tmp + std::size_t(start) * 2 * hidden, count, stream);
+            }
+        } else if (capturing_embed) {
+            if (n < 0 || stage_row_offset > std::size_t(kEmbedStageRows) ||
+                std::size_t(n) > std::size_t(kEmbedStageRows) - stage_row_offset) {
+                throw std::invalid_argument(
+                    "Mistral 5: captured file embedding draft rows exceed the staging block");
+            }
+            if (!embed_stage_device.p) {
+                throw std::logic_error(
+                    "Mistral 5: file-backed embedding staging is not configured");
+            }
+            for (int start = 0; start < n; start += kEmbedStageRows) {
+                const int count = std::min(kEmbedStageRows, n - start);
+                kernels::draft_input_rows<G>(
+                    static_cast<const B*>(embed_stage_device.p) +
+                        (stage_row_offset + std::size_t(start)) * hidden,
+                    start ? current + std::size_t(start - 1) * hidden : prior,
+                    current + std::size_t(start) * hidden, d.norm_e, d.norm_h,
+                    tmp + std::size_t(start) * 2 * hidden, count, stream);
+            }
+        } else {
+            if (n < 0) {
+                throw std::invalid_argument("Mistral 5: invalid file embedding token count");
+            }
+            if (host_tokens.size() < std::size_t(n)) {
+                throw std::invalid_argument(
+                    "Mistral 5: file-backed embedding needs the call's host token ids");
+            }
+            for (int start = 0; start < n; start += kEmbedStageRows) {
+                const int count = std::min(kEmbedStageRows, n - start);
+                stage_embed_rows(host_tokens.subspan(std::size_t(start)), count);
+                kernels::draft_input_rows<G>(
+                    static_cast<const B*>(embed_stage_device.p),
+                    start ? current + std::size_t(start - 1) * hidden : prior,
+                    current + std::size_t(start) * hidden, d.norm_e, d.norm_h,
+                    tmp + std::size_t(start) * 2 * hidden, count, stream);
+            }
+        }
         CUDA_CHECK(cudaMemcpyAsync(prior, current + (n - 1) * hidden, hidden * sizeof(B),
                                    cudaMemcpyDeviceToDevice, stream));
         B* projected = tmp + 2 * n * hidden;
@@ -2714,8 +2810,14 @@ struct Core {
         auto* ids       = static_cast<int*>(draft_ids.p);
         auto* state     = static_cast<B*>(draft_state.p);
         const Part part = {&seq, 0, 1, {}};
-        kernels::draft_input<G>(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
-                             d.norm_e, d.norm_h, tmp, 1, stream);
+        if (model.file_embedding) {
+            kernels::draft_input_rows<G>(static_cast<const B*>(embed_stage_device.p),
+                                         j ? state : last_hidden(seq), nullptr, d.norm_e, d.norm_h,
+                                         tmp, 1, stream);
+        } else {
+            kernels::draft_input<G>(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
+                                    d.norm_e, d.norm_h, tmp, 1, stream);
+        }
         linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
         const bool forked = forks(1);
         const auto routes = [&] {
@@ -2769,6 +2871,30 @@ struct Core {
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < steps; ++j) {
+            if (model.file_embedding) {
+                std::int32_t token = 0;
+                if (j == 0) {
+                    if (anchor < 0 || anchor >= vocab) {
+                        throw std::invalid_argument("Invalid Mistral 5 token");
+                    }
+                    token = anchor;
+                } else {
+                    if (!draft_token || !draft_token_ready) {
+                        throw std::logic_error(
+                            "Mistral 5: file-backed MTP draft token slot is not configured");
+                    }
+                    auto* host = static_cast<std::int32_t*>(draft_token->data());
+                    CUDA_CHECK(cudaMemcpyAsync(host, ids + j, sizeof(std::int32_t),
+                                               cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaEventRecord(draft_token_ready->event, stream));
+                    CUDA_CHECK(cudaEventSynchronize(draft_token_ready->event));
+                    token = *host;
+                    if (token < 0 || token >= vocab) {
+                        throw std::invalid_argument("Invalid Mistral 5 token");
+                    }
+                }
+                stage_embed_rows(Tokens(&token, 1), 1);
+            }
             if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
                 graphs[slot].draft[j].launch(stream);
             } else {
@@ -2951,12 +3077,124 @@ struct Core {
         dense_linear_on(r, l.down, tmp, dense_partial(r), hidden, dim, n, true);
     }
 
+    // File-backed token embedding staging: gather `count` rows from the artifact into the pinned
+    // stage block, copy them to the device stage block on `stream`, and record `embed_copy` so the
+    // pinned block is not overwritten before that copy completes.
+    void wait_embed_copy() {
+        if (!embed_copy_recorded) { return; }
+        CUDA_CHECK(cudaEventSynchronize(embed_copy.event));
+        embed_copy_recorded = false;
+    }
+
+    void stage_embed_rows(Tokens tokens, int count) {
+        if (!model.file_embedding) {
+            throw std::logic_error("Mistral 5: staged rows need a file-backed token embedding");
+        }
+        if (count < 0 || count > kEmbedStageRows) {
+            throw std::invalid_argument("Mistral 5: invalid file embedding staging row count");
+        }
+        const std::size_t rows = std::size_t(count);
+        if (tokens.size() < rows) {
+            throw std::invalid_argument(
+                "Mistral 5: file-backed embedding needs the call's host token ids");
+        }
+        const std::size_t row_bytes = std::size_t(hidden) * sizeof(B);
+        if (std::size_t(model.file_embedding->row_bytes) != row_bytes || !embed_stage_host ||
+            !embed_stage_device.p) {
+            throw std::logic_error("Mistral 5: file-backed embedding staging is not configured");
+        }
+        if (rows != 0 && rows > std::numeric_limits<std::size_t>::max() / row_bytes) {
+            throw std::invalid_argument("Mistral 5: file embedding staging size overflows");
+        }
+        const std::size_t bytes = rows * row_bytes;
+        if (bytes > embed_stage_host->size() || bytes > embed_stage_device.bytes) {
+            throw std::logic_error("Mistral 5: file embedding staging block is too small");
+        }
+        wait_embed_copy();
+        if (bytes == 0) { return; }
+        model.file_embedding->gather(tokens.first(rows), std::span<std::byte>(
+                                                               static_cast<std::byte*>(
+                                                                   embed_stage_host->data()),
+                                                               bytes));
+        CUDA_CHECK(cudaMemcpyAsync(embed_stage_device.p, embed_stage_host->data(), bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(embed_copy.event, stream));
+        embed_copy_recorded = true;
+    }
+
+    // A graph replay's token embedding reads the device staging block, which the captured graph
+    // does not fill. Stage the launch's rows there before the launch, in stream order after the
+    // prior graph's read and after the previous host-to-device copy consumed the pinned block.
+    void stage_embed_for_graph(Tokens tokens) {
+        if (!model.file_embedding) {
+            throw std::logic_error(
+                "Mistral 5: graph embedding staging needs a file-backed token embedding");
+        }
+        if (capturing_embed) {
+            throw std::logic_error("Mistral 5: cannot stage graph embedding rows during capture");
+        }
+        if (tokens.empty() || tokens.size() > std::size_t(kEmbedStageRows)) {
+            throw std::invalid_argument(
+                "Mistral 5: graph embedding staging needs 1 to 256 host token ids");
+        }
+        stage_embed_rows(tokens, int(tokens.size()));
+    }
+
+    void embed_file_rows(Tokens tokens, float* residual, int n) {
+        if (!model.file_embedding) {
+            throw std::logic_error("Mistral 5: staged rows need a file-backed token embedding");
+        }
+        if (capturing_embed) {
+            if (n < 0 || n > kEmbedStageRows) {
+                throw std::invalid_argument(
+                    "Mistral 5: captured file embedding needs 0 to 256 tokens");
+            }
+            if (!embed_stage_device.p) {
+                throw std::logic_error(
+                    "Mistral 5: file-backed embedding staging is not configured");
+            }
+            if (n > 0 && residual == nullptr) {
+                throw std::invalid_argument(
+                    "Mistral 5: file-backed embedding needs residual rows");
+            }
+            if (n > 0) {
+                kernels::embed_rows<G>(static_cast<const B*>(embed_stage_device.p), residual, n,
+                                       stream);
+            }
+            return;
+        }
+        if (n < 0) {
+            throw std::invalid_argument("Mistral 5: invalid file embedding token count");
+        }
+        if (tokens.size() < std::size_t(n)) {
+            throw std::invalid_argument(
+                "Mistral 5: file-backed embedding needs the call's host token ids");
+        }
+        if (n > 0 && residual == nullptr) {
+            throw std::invalid_argument("Mistral 5: file-backed embedding needs residual rows");
+        }
+        for (int start = 0; start < n; start += kEmbedStageRows) {
+            const int count = std::min(kEmbedStageRows, n - start);
+            stage_embed_rows(tokens.subspan(std::size_t(start)), count);
+            kernels::embed_rows<G>(static_cast<const B*>(embed_stage_device.p),
+                                   residual + std::size_t(start) * 3 * hidden, count, stream);
+        }
+    }
+
     // A dense call over all ranks: every rank computes its shares of the target layers and
     // exchanges dense projection sums in FP32 and BF16-rounds once. The head is gathered in
     // token-major rows for narrow calls. `selected`, when set, names the call rows whose logits
     // columns `first` .. write (in its order); every other row leaves none.
-    void dense_run(Parts parts, int n, int limit, int rows, int first,
+    void dense_run(Parts parts, int n, int limit, int rows, int first, Tokens host_tokens,
                    std::span<const int> selected = {}) {
+        if (model.file_embedding && n < 0) {
+            throw std::invalid_argument("Mistral 5: invalid file embedding token count");
+        }
+        if (model.file_embedding && !capturing_embed &&
+            host_tokens.size() < std::size_t(n)) {
+            throw std::invalid_argument(
+                "Mistral 5: file-backed embedding needs the call's host token ids");
+        }
         dense_prologue();
         const std::size_t ranks = device.size();
         auto* residual0 = static_cast<float*>(dense_ranks[0].residual.p);
@@ -2964,7 +3202,11 @@ struct Core {
         bool image = false;
         {
             RankBinding bind(device, 0);
-            kernels::embed<G>(ids0, model.embedding, residual0, n, stream);
+            if (model.file_embedding) {
+                embed_file_rows(host_tokens, residual0, n);
+            } else {
+                kernels::embed<G>(ids0, model.embedding, residual0, n, stream);
+            }
             image = model.vision && parts.size() == 1 &&
                     inject(*parts.front().sequence, n, residual0);
             if (image && model.mtp) {
@@ -3216,7 +3458,17 @@ struct Core {
                         hidden * sizeof(B), count - 1, cudaMemcpyDeviceToDevice, stream));
                 }
                 auto* positions0 = static_cast<const int*>(dense_ranks[0].positions.p);
-                advance_draft(*part.sequence, ids0 + from, positions0 + pi,
+                Tokens part_tokens{};
+                if (model.file_embedding && !capturing_embed) {
+                    if (std::size_t(from) > host_tokens.size() ||
+                        std::size_t(count) > host_tokens.size() - std::size_t(from)) {
+                        throw std::invalid_argument(
+                            "Mistral 5: file-backed embedding needs the call's host token ids");
+                    }
+                    part_tokens =
+                        host_tokens.subspan(std::size_t(from), std::size_t(count));
+                }
+                advance_draft(*part.sequence, part_tokens, std::size_t(from), positions0 + pi,
                               x_of(0) + from * hidden, tmp_of(0), count, image);
             }
         }
@@ -3339,7 +3591,15 @@ struct Core {
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()). Whole path on rank 0.
-    void whole_run(Parts parts, int n, int limit, int rows, int first) {
+    void whole_run(Parts parts, int n, int limit, int rows, int first, Tokens host_tokens) {
+        if (model.file_embedding && n < 0) {
+            throw std::invalid_argument("Mistral 5: invalid file embedding token count");
+        }
+        if (model.file_embedding && !capturing_embed &&
+            host_tokens.size() < std::size_t(n)) {
+            throw std::invalid_argument(
+                "Mistral 5: file-backed embedding needs the call's host token ids");
+        }
         const int chunk = std::min(n, int(options.prefill_chunk));
         auto* residual  = span_rows ? span_rows : static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
@@ -3357,7 +3617,11 @@ struct Core {
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
-        kernels::embed<G>(ids, model.embedding, residual, n, stream);
+        if (model.file_embedding) {
+            embed_file_rows(host_tokens, residual, n);
+        } else {
+            kernels::embed<G>(ids, model.embedding, residual, n, stream);
+        }
         const bool image = model.vision && parts.size() == 1 && n == chunk &&
                            inject(*parts.front().sequence, n, residual);
         if (image && model.mtp) {
@@ -3487,8 +3751,18 @@ struct Core {
                                                      hidden * sizeof(B), hidden * sizeof(B),
                                                      count - 1, cudaMemcpyDeviceToDevice, stream));
                     }
-                    advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
-                                  x + from * hidden, tmp, count, image);
+                    Tokens part_tokens{};
+                    if (model.file_embedding && !capturing_embed) {
+                        const std::size_t offset = std::size_t(row + from);
+                        if (offset > host_tokens.size() ||
+                            std::size_t(count) > host_tokens.size() - offset) {
+                            throw std::invalid_argument(
+                                "Mistral 5: file-backed embedding needs the call's host token ids");
+                        }
+                        part_tokens = host_tokens.subspan(offset, std::size_t(count));
+                    }
+                    advance_draft(*part.sequence, part_tokens, std::size_t(row + from),
+                                  at + row / chunk + i, x + from * hidden, tmp, count, image);
                 }
             }
             if (kept) {
@@ -3503,13 +3777,13 @@ struct Core {
 
     // Dispatches a call: dense tensor parallelism for a call of at most kDenseTokens tokens, else
     // the whole rank-0 path with replicated state gathered beforehand and scattered afterwards.
-    void run(Parts parts, int n, int limit, int rows, int first) {
+    void run(Parts parts, int n, int limit, int rows, int first, Tokens host_tokens) {
         if (dense_call(n)) {
-            dense_run(parts, n, limit, rows, first);
+            dense_run(parts, n, limit, rows, first, host_tokens);
             return;
         }
         if (!replicated()) {
-            whole_run(parts, n, limit, rows, first);
+            whole_run(parts, n, limit, rows, first, host_tokens);
             return;
         }
         if (parts.size() != 1) {
@@ -3522,7 +3796,7 @@ struct Core {
         const auto to  = old + std::uint32_t(n);
         dense_prologue();
         sync_before_whole(seq);
-        whole_run(parts, n, limit, rows, first);
+        whole_run(parts, n, limit, rows, first, host_tokens);
         sync_after_whole(seq, old, to);
         dense_epilogue();
     }
@@ -3539,13 +3813,16 @@ struct Core {
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
+            const std::vector<std::int32_t> zeros(std::size_t(n), 0);
             if (replicated()) {
                 const auto saved = sequences.front().position;
                 sequences.front().position = std::uint32_t(from);
-                run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
+                run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0,
+                    Tokens(zeros));
                 sequences.front().position = saved;
             } else {
-                run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
+                run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0,
+                    Tokens(zeros));
             }
         } else {
             CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
@@ -3621,6 +3898,7 @@ struct Core {
             input.size() <= graphs[slot].plain.size() &&
             (n == 1 || (verifies && !seq.trail_row)) &&
             seq.next_image == seq.items.size()) {
+            if (model.file_embedding) { stage_embed_for_graph(input.first(std::size_t(n))); }
             (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
         } else {
             span_rows = static_cast<float*>(borrowed.p);
@@ -3629,7 +3907,7 @@ struct Core {
                                                       std::size_t(n) * span_row);
             }
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
-                int(seq.position) + n, int(rows), int(first));
+                int(seq.position) + n, int(rows), int(first), input);
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
@@ -3759,7 +4037,7 @@ struct Core {
         for (std::size_t b = 0; b < takes.size(); ++b) {
             std::array<Part, kSpanChunks> parts{};
             std::array<int, kSpanChunks> at{};
-            std::vector<int> ids;
+            std::vector<std::int32_t> ids;
             int count = 0, n = 0, limit = 0;
             for (std::size_t k = 0; k < seq_ids.size(); ++k) {
                 const int t = takes[b][k];
@@ -3787,7 +4065,7 @@ struct Core {
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), std::size_t(kSpanChunks) * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
             dense_run(std::span<const Part>(parts).first(count), n, limit, int(selected.size()),
-                      columns, selected);
+                      columns, Tokens(ids.data(), ids.size()), selected);
             columns += int(selected.size());
         }
         for (std::size_t i = 0; i < pieces.size(); ++i) {
@@ -3859,9 +4137,10 @@ struct Core {
                 graph = &graphs[0].triple_decode;
             }
             if (graph && graph->ready()) {
+                if (model.file_embedding) { stage_embed_for_graph(ids); }
                 graph->launch(stream);
             } else {
-                run(Parts(parts).first(count), n, limit, n, int(row));
+                run(Parts(parts).first(count), n, limit, n, int(row), ids);
             }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
@@ -4126,9 +4405,25 @@ void Executor::warm_up() {
         for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
         if (options().cuda_graphs) {
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            struct EmbedCaptureScope {
+                bool& flag;
+                bool prior;
+
+                explicit EmbedCaptureScope(bool& value) : flag(value), prior(value) {
+                    flag = true;
+                }
+
+                ~EmbedCaptureScope() { flag = prior; }
+
+                EmbedCaptureScope(const EmbedCaptureScope&)            = delete;
+                EmbedCaptureScope& operator=(const EmbedCaptureScope&) = delete;
+            };
             const auto record = [&](auto&& body) {
                 DecodeGraphDefinition definition;
-                definition.capture(p.stream, body);
+                {
+                    const EmbedCaptureScope scope(p.capturing_embed);
+                    definition.capture(p.stream, body);
+                }
                 DecodeGraphExecutable out;
                 out.instantiate(definition);
                 out.upload(p.stream);
@@ -4149,7 +4444,8 @@ void Executor::warm_up() {
                         const typename Run::Part part{&seq, 0, int(n),
                                                       n == 1 ? kernels::Trail{} : p.trail_at(0)};
                         (steered ? g.steered : g.plain).push_back(record([&] {
-                            p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0);
+                            p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0,
+                                  Tokens{});
                         }));
                     }
                 }
@@ -4168,7 +4464,7 @@ void Executor::warm_up() {
                             {&peer, width, width, verify ? p.trail_at(1) : kernels::Trail{}},
                         }};
                         (verify ? g.pair_verify[j] : g.pair_decode[j]) = record([&] {
-                            p.run(parts, 2 * width, limit, 2 * width, 0);
+                            p.run(parts, 2 * width, limit, 2 * width, 0, Tokens{});
                         });
                     }
                 }
@@ -4180,7 +4476,7 @@ void Executor::warm_up() {
                     {&p.sequences[2], 2, 1, kernels::Trail{}},
                 }};
                 p.graphs[0].triple_decode = record([&] {
-                    p.run(parts, 3, limit, 3, 0);
+                    p.run(parts, 3, limit, 3, 0, Tokens{});
                 });
             }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));

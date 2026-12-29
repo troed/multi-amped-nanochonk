@@ -53,6 +53,14 @@ was 39.52 tok/s versus 40.05 tok/s for the earlier fork run.
   overlap transfers with computation; matched checks produced byte-identical outputs.
 - **Disabled-thinking template.** The Mistral 5 chat template closes an empty thinking block when
   thinking is disabled.
+- **Optional file-backed token embedding.** `--embedding-residency file` stages Mistral 5 Nano's
+  token rows from the artifact file in bounded 256-row buffers, saving about 1.5 GiB of host RSS
+  with identical output. On the balanced production A/B (host experts, no drafts), short decode
+  and filler prefill were within 1% of the mapped host table, 5.8k random-token prefill was 1.1%
+  slower (pair medians -1.8% and -0.4%, within the host arm's 2.8% repeat spread, while reading
+  2.3–9.1 MB from storage per request, with best-effort row page readahead), and three-request
+  decode was 1.7% slower inside the host range; every workload met the 1.5%/3% gate. The
+  production service was restored to the baseline binary after measurement.
 - **Dense tensor parallelism (experimental).** Mistral 5 Nano dense tensor-parallel work is
   included, but is not presented as a validated production configuration.
 - **Selected upstream changes.** Selected upstream fixes and performance changes are integrated as

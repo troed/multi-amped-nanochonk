@@ -173,6 +173,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
 std::string json_escape(std::string_view value);
 std::string kv_cache_name(KvCacheStorage storage);
 std::string expert_residency_name(ExpertResidency residency);
+std::string embedding_residency_name(EmbeddingResidency residency);
 std::string proposal_head_name(ProposalHead head);
 std::uint64_t file_size_or_zero(const std::string& path);
 

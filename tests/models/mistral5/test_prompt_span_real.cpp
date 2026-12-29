@@ -3,6 +3,7 @@
 // positions the attention's index selects, in chunks of 512 tokens and of 8192 (the default, whose
 // chunks borrow their workspace from an automatic expert cache):
 //   NINFER_MISTRAL5_ARTIFACT  a .ninfer of the family
+//   NINFER_MISTRAL5_EMBEDDING device (the default), host or file places the token embedding
 //   NINFER_SPAN_EXPERTS       host (the default) or disk
 //   NINFER_SPAN_CACHE_MIB     a fixed expert cache; unset, an automatic cache
 //   NINFER_SPAN_HOLD_MIB      device memory held before the model loads, so that an automatic cache
@@ -34,13 +35,16 @@ int main() {
     if (const char* mib = std::getenv("NINFER_SPAN_HOLD_MIB")) {
         CUDA_CHECK(cudaMalloc(&held, std::size_t(std::stoull(mib)) << 20));
     }
-    const artifact::Reader reader(artifact_path);
-    const char* place = std::getenv("NINFER_SPAN_EXPERTS");
+    const auto embedding = test::embedding_residency_from_env();
+    auto reader          = std::make_shared<artifact::Reader>(artifact_path);
+    const char* place    = std::getenv("NINFER_SPAN_EXPERTS");
     auto model = test::load_mistral5(reader, artifact_path,
                                      place != nullptr && std::string_view(place) == "disk"
                                          ? ExpertResidency::Disk
                                          : ExpertResidency::Host,
-                                     device);
+                                     embedding, device);
+    std::cout << "Mistral 5 prompt spans embedding " << test::embedding_residency_name(embedding)
+              << '\n';
     const std::uint32_t history = models::mistral5::index_top + 100;
     int failures                = 0;
     for (const std::uint32_t chunk : {512U, 8192U}) {

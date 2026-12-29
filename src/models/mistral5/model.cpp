@@ -348,8 +348,24 @@ bool streamed_vision_block_binding(std::string_view name) {
            field == "feed_forward/w2/weight";
 }
 
+void validate_embedding_residency(EmbeddingResidency embedding) {
+    if (embedding == EmbeddingResidency::Auto) {
+        throw std::invalid_argument(
+            "Mistral 5 embedding residency must be device, host or file; auto is resolved before "
+            "loading");
+    }
+}
+
+void validate_embedding_owner(EmbeddingResidency embedding,
+                              const std::shared_ptr<const artifact::Reader>& reader_owner) {
+    if (embedding == EmbeddingResidency::File && !reader_owner) {
+        throw std::invalid_argument(
+            "Mistral 5 file-backed embedding requires a non-null artifact reader owner");
+    }
+}
+
 bool rank0_device_binding(std::string_view name, bool mtp, bool draft_head, bool vision,
-                          bool stream_vision, bool host_embedding) {
+                          bool stream_vision, EmbeddingResidency embedding) {
     if (name.find("/experts/w1") != std::string_view::npos ||
         name.find("/experts/w2") != std::string_view::npos) {
         return false;
@@ -360,7 +376,7 @@ bool rank0_device_binding(std::string_view name, bool mtp, bool draft_head, bool
     }
     if (name == "proposal/head") { return mtp && draft_head; }
     if (name.starts_with("text/")) {
-        return name != "text/tok_embeddings/weight" || !host_embedding;
+        return name != "text/tok_embeddings/weight" || embedding == EmbeddingResidency::Device;
     }
     return false;
 }
@@ -369,14 +385,14 @@ template <class G>
 std::vector<std::uint64_t> dense_weight_bytes_as(const artifact::Reader& reader,
                                                  std::span<const TensorShare> shares, bool mtp,
                                                  bool draft_head, bool vision, bool stream_vision,
-                                                 bool host_embedding) {
+                                                 EmbeddingResidency embedding) {
     std::vector<std::uint64_t> bytes(shares.size(), 0);
     if (shares.empty()) { return bytes; }
     // Rank 0's whole device-resident objects under the load's flags: each object counted once
     // even when bound to several pieces.
     std::unordered_set<std::size_t> counted;
     for (const auto& [name, binding] : reader.directory().bindings) {
-        if (!rank0_device_binding(name, mtp, draft_head, vision, stream_vision, host_embedding)) {
+        if (!rank0_device_binding(name, mtp, draft_head, vision, stream_vision, embedding)) {
             continue;
         }
         for (const auto& part : binding.parts) {
@@ -449,14 +465,17 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                                ExpertResidency placement,
                                const artifact::MaterializeOptions& materialize, bool mtp,
                                bool draft_head, bool vision, bool stream_vision,
-                               bool host_embedding, DeviceContext& device,
+                               EmbeddingResidency embedding, DeviceContext& device,
                                const StartupObserver* observer,
                                std::span<const double> expert_split,
                                const ExpertRouteCounts& expert_counts,
                                std::span<const double> dense_split,
                                const std::filesystem::path& routing_profile,
                                std::optional<std::uint64_t> expert_cache_bytes,
-                               std::uint32_t max_context, bool expert_fxs) {
+                               std::uint32_t max_context, bool expert_fxs,
+                               std::shared_ptr<const artifact::Reader> reader_owner) {
+    validate_embedding_residency(embedding);
+    validate_embedding_owner(embedding, reader_owner);
     constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     constexpr const char* pattern = G::pattern;
     constexpr int count = int(sizeof(G::pattern)) - 1;
@@ -624,7 +643,14 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     };
     const auto table =
         bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
-             host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+             embedding == EmbeddingResidency::Device
+                 ? artifact::Residency::Device
+                 : embedding == EmbeddingResidency::Host ? artifact::Residency::Mapped
+                                                         : artifact::Residency::File);
+    if (embedding == EmbeddingResidency::File) {
+        out.file_embedding = FileEmbedding::open(reader_owner, table.binding.parts.front().object,
+                                                 table.binding, vocab, hidden);
+    }
     bind(out.head, "output/weight", {vocab, hidden});
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
@@ -1052,7 +1078,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         for (auto& l : out.layers) { own(l); }
         if (out.mtp) { own(out.mtp->layer); }
     }
-    if (host_embedding) {
+    if (embedding == EmbeddingResidency::Host) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
@@ -1147,7 +1173,8 @@ bool dense_parallel_devices_compatible(const DeviceContext& device, std::string*
 std::vector<std::uint64_t> dense_weight_bytes(const artifact::Reader& reader,
                                               std::span<const TensorShare> shares, bool mtp,
                                               bool draft_head, bool vision, bool stream_vision,
-                                              bool host_embedding) {
+                                              EmbeddingResidency embedding) {
+    validate_embedding_residency(embedding);
     const auto& c = reader.directory().component("text").config;
     if (!c.contains("dim")) {
         throw artifact::ArtifactError(
@@ -1155,11 +1182,11 @@ std::vector<std::uint64_t> dense_weight_bytes(const artifact::Reader& reader,
     }
     if (c.at("dim") == Nano::hidden) {
         return dense_weight_bytes_as<Nano>(reader, shares, mtp, draft_head, vision, stream_vision,
-                                           host_embedding);
+                                           embedding);
     }
     if (c.at("dim") == Flash::hidden) {
         return dense_weight_bytes_as<Flash>(reader, shares, mtp, draft_head, vision, stream_vision,
-                                            host_embedding);
+                                            embedding);
     }
     throw artifact::ArtifactError(
         "Mistral 5 dense tensor parallelism: unrecognized text hidden size");
@@ -1168,19 +1195,23 @@ std::vector<std::uint64_t> dense_weight_bytes(const artifact::Reader& reader,
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
                             const artifact::MaterializeOptions& materialize, bool mtp,
-                            bool draft_head, bool vision, bool stream_vision, bool host_embedding,
-                            DeviceContext& device,
+                            bool draft_head, bool vision, bool stream_vision,
+                            EmbeddingResidency embedding, DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
                             const ExpertRouteCounts& expert_counts,
                             std::span<const double> dense_split,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
-                            std::uint32_t max_context, bool expert_fxs) {
+                            std::uint32_t max_context, bool expert_fxs,
+                            std::shared_ptr<const artifact::Reader> reader_owner) {
+    validate_embedding_residency(embedding);
+    validate_embedding_owner(embedding, reader_owner);
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
     return as(reader, path, placement, materialize, mtp, draft_head, vision, stream_vision,
-              host_embedding, device, observer, expert_split, expert_counts, dense_split,
-              routing_profile, expert_cache_bytes, max_context, expert_fxs);
+              embedding, device, observer, expert_split, expert_counts, dense_split,
+              routing_profile, expert_cache_bytes, max_context, expert_fxs,
+              std::move(reader_owner));
 }
 
 } // namespace ninfer::models::mistral5

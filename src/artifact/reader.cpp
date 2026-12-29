@@ -437,6 +437,30 @@ std::vector<std::byte> Reader::read_range(std::uint64_t offset, std::uint64_t by
     return result;
 }
 
+MappedRange Reader::map_range(std::uint64_t offset, std::uint64_t bytes) const {
+    const auto parts = segments(offset, bytes);
+    if (parts.size() != 1 || parts.front().destination_offset != 0) { return {}; }
+    return impl_->file(parts.front().file_index)
+        .map_readonly(parts.front().file_offset, bytes);
+}
+
+bool Reader::can_map_range(std::uint64_t offset, std::uint64_t bytes) const noexcept {
+#ifdef _WIN32
+    (void)offset;
+    (void)bytes;
+    return false;
+#else
+    try {
+        const auto parts = segments(offset, bytes);
+        return parts.size() == 1 && parts.front().destination_offset == 0 &&
+               parts.front().bytes == bytes;
+    } catch (...) {
+        // noexcept: malformed extents and allocation failures both report no mapping.
+        return false;
+    }
+#endif
+}
+
 std::vector<std::byte> Reader::read_object(ObjectHandle handle) const {
     validate_object(handle);
     const auto& object = directory().object(handle);

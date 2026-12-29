@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -103,9 +104,10 @@ int main() {
     {
         DeviceContext device(ids);
         device.bind_to_current_thread();
-        auto model = mistral5::load(reader, artifact_path, place, {}, /*mtp*/true, /*draft_head*/false,
-                                    /*vision*/false, /*stream_vision*/false, /*host_embedding*/false,
-                                    device, nullptr, {}, {}, std::span<const double>(split));
+        auto model = mistral5::load(reader, artifact_path, place, {}, /*mtp*/true,
+                                    /*draft_head*/false, /*vision*/false, /*stream_vision*/false,
+                                    EmbeddingResidency::Device, device, nullptr, {}, {},
+                                    std::span<const double>(split));
         check(model != nullptr, "split model loads");
         if (model) {
             check(model->shares.size() == 2, "two dense shares");
@@ -116,14 +118,14 @@ int main() {
                   "rank 0 keeps the whole dense layers, head and MTP");
 
             const std::span<const mistral5::TensorShare> share_span(model->shares);
-            const auto accounted =
-                mistral5::dense_weight_bytes(reader, share_span, true, false, false, false, false);
+            const auto accounted = mistral5::dense_weight_bytes(
+                reader, share_span, true, false, false, false, EmbeddingResidency::Device);
             check(accounted.size() == 2 && accounted[0] == model->rank_bytes[0] &&
                       accounted[1] == model->rank_bytes[1],
                   "dense_weight_bytes matches loaded device rank bytes under the load flags");
             const auto defaults = mistral5::dense_weight_bytes(reader, share_span);
-            const auto all_disabled =
-                mistral5::dense_weight_bytes(reader, share_span, false, false, false, false, false);
+            const auto all_disabled = mistral5::dense_weight_bytes(
+                reader, share_span, false, false, false, false, EmbeddingResidency::Device);
             check(defaults == all_disabled,
                   "dense_weight_bytes default flags disable optional components");
             const std::uint64_t mtp_bytes = binding_group_bytes([](const std::string& name) {
@@ -135,21 +137,31 @@ int main() {
                 return name == "text/tok_embeddings/weight";
             });
             if (embedding_bytes > 0) {
-                const auto host_mapped = mistral5::dense_weight_bytes(reader, share_span, true,
-                                                                      false, false, false, true);
+                const auto host_mapped = mistral5::dense_weight_bytes(
+                    reader, share_span, true, false, false, false, EmbeddingResidency::Host);
                 check(host_mapped[0] + embedding_bytes == accounted[0],
                       "dense_weight_bytes excludes a host-mapped embedding");
+                const auto file_backed = mistral5::dense_weight_bytes(
+                    reader, share_span, true, false, false, false, EmbeddingResidency::File);
+                check(file_backed == host_mapped,
+                      "dense_weight_bytes excludes a file-backed embedding like a host-mapped one");
+                bool auto_rejected = false;
+                try {
+                    (void)mistral5::dense_weight_bytes(
+                        reader, share_span, true, false, false, false, EmbeddingResidency::Auto);
+                } catch (const std::invalid_argument&) { auto_rejected = true; }
+                check(auto_rejected, "dense_weight_bytes rejects an unresolved Auto placement");
             }
             const std::uint64_t proposal_bytes = binding_group_bytes([](const std::string& name) {
                 return name == "proposal/head";
             });
             if (proposal_bytes > 0) {
                 const auto with_draft_head = mistral5::dense_weight_bytes(
-                    reader, share_span, true, true, false, false, false);
+                    reader, share_span, true, true, false, false, EmbeddingResidency::Device);
                 check(with_draft_head[0] == accounted[0] + proposal_bytes,
                       "dense_weight_bytes adds the draft head only when enabled");
                 const auto head_without_mtp = mistral5::dense_weight_bytes(
-                    reader, share_span, false, true, false, false, false);
+                    reader, share_span, false, true, false, false, EmbeddingResidency::Device);
                 check(head_without_mtp[0] == accounted[0] - mtp_bytes,
                       "dense_weight_bytes requires MTP for the draft head");
             }
@@ -157,8 +169,8 @@ int main() {
                 return name.starts_with("vision/");
             });
             if (vision_bytes > 0) {
-                const auto with_vision = mistral5::dense_weight_bytes(reader, share_span, true,
-                                                                      false, true, false, false);
+                const auto with_vision = mistral5::dense_weight_bytes(
+                    reader, share_span, true, false, true, false, EmbeddingResidency::Device);
                 check(with_vision[0] == accounted[0] + vision_bytes,
                       "dense_weight_bytes adds the vision tower only when enabled");
                 const std::uint64_t streamed_bytes =
@@ -178,8 +190,8 @@ int main() {
                                field == "feed_forward/w3/weight" ||
                                field == "feed_forward/w2/weight";
                     });
-                const auto streamed = mistral5::dense_weight_bytes(reader, share_span, true,
-                                                                   false, true, true, false);
+                const auto streamed = mistral5::dense_weight_bytes(
+                    reader, share_span, true, false, true, true, EmbeddingResidency::Device);
                 check(streamed[0] + streamed_bytes == with_vision[0],
                       "dense_weight_bytes excludes streamed vision block matrices");
             }
@@ -373,8 +385,9 @@ int main() {
             const auto expect_invalid = [&](std::vector<double> weights, const char* what) {
                 try {
                     auto bad = mistral5::load(
-                        reader, artifact_path, place, {}, /*mtp*/true, false, false, false, false,
-                        device, nullptr, {}, {}, std::span<const double>(weights));
+                        reader, artifact_path, place, {}, /*mtp*/true, false, false, false,
+                        EmbeddingResidency::Device, device, nullptr, {}, {},
+                        std::span<const double>(weights));
                     (void)bad;
                     check(false, std::string("invalid split loads: ") + what);
                 } catch (const std::invalid_argument&) {
@@ -385,7 +398,56 @@ int main() {
             };
             expect_invalid({1.0}, "wrong split size");
             expect_invalid({1.0, 0.0}, "zero split weight");
+
+            const auto expect_invalid_embedding = [&](EmbeddingResidency embedding,
+                                                      const char* what) {
+                try {
+                    auto bad = mistral5::load(
+                        reader, artifact_path, place, {}, /*mtp*/true, false, false, false,
+                        embedding, device, nullptr, {}, {},
+                        std::span<const double>(split));
+                    (void)bad;
+                    check(false, std::string("invalid embedding residency loads: ") + what);
+                } catch (const std::invalid_argument&) {
+                } catch (const std::exception& error) {
+                    check(false,
+                          std::string("invalid embedding residency threw a different exception: ") +
+                              what + " (" + error.what() + ")");
+                }
+            };
+            expect_invalid_embedding(EmbeddingResidency::Auto, "auto");
+            expect_invalid_embedding(EmbeddingResidency::File, "file without a reader owner");
         }
+    }
+
+    // File-backed embedding: the model keeps the shared reader and table metadata; the table is
+    // not materialized on any device and its device accounting matches Host.
+    {
+        DeviceContext single(ids.front());
+        single.bind_to_current_thread();
+        auto shared = std::make_shared<artifact::Reader>(artifact_path);
+        {
+            auto model = mistral5::load(*shared, artifact_path, place, {}, /*mtp*/false, false,
+                                        false, false, EmbeddingResidency::File, single, nullptr,
+                                        {}, {}, {}, {}, {}, 0, false, shared);
+            check(model != nullptr, "file embedding model loads");
+            if (model) {
+                check(model->file_embedding.has_value(),
+                      "file embedding model retains FileEmbedding");
+                check(model->embedding == nullptr,
+                      "file embedding model leaves the device/mapped embedding unused");
+                if (model->file_embedding) {
+                    const auto& table = *model->file_embedding;
+                    check(table.reader == shared, "FileEmbedding keeps the shared reader owner");
+                    check(table.rows == std::uint32_t(mistral5::vocab),
+                          "FileEmbedding rows cover the vocabulary");
+                    const auto hidden = std::uint32_t(model->hidden());
+                    check(table.row_bytes == hidden * 2,
+                          "FileEmbedding row stride matches hidden BF16 rows");
+                }
+            }
+        }
+        // The model and its device allocations are released before the next GPU load.
     }
 
     // Single-device load with an empty dense split keeps today's whole path.
@@ -393,7 +455,7 @@ int main() {
         DeviceContext single(ids.front());
         single.bind_to_current_thread();
         auto model = mistral5::load(reader, artifact_path, place, {}, /*mtp*/false, false,
-                                    false, false, false, single, nullptr);
+                                    false, false, EmbeddingResidency::Device, single, nullptr);
         check(model != nullptr, "single-device model loads");
         if (model) {
             check(model->shares.empty(), "single-device shares are empty");

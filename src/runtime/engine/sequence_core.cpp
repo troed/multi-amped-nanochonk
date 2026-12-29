@@ -3631,6 +3631,9 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
     out.sequence  = primary.sequence;
     out.workspace = primary.workspace;
     out.kv_payload_bytes              = memory.kv_bytes;
+    if constexpr (requires { memory.embedding_pinned_bytes; }) {
+        out.embedding_staging_bytes = memory.embedding_pinned_bytes;
+    }
     out.expert_cache_bytes = memory.experts.cache_bytes;
     out.runtime_reservation_bytes = memory.kv_bytes + memory.workspace_bytes +
         memory.experts.cache_bytes + memory.experts.bank_bytes + memory.experts.metadata_bytes +

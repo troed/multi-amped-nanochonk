@@ -159,7 +159,7 @@ std::string usage_text() {
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
-           "       [--embedding-residency device|host]\n"
+           "       [--embedding-residency device|host|file]\n"
            "       [--lora FNAME[,...]] [--lora-scaled FNAME:SCALE[,...]]\n"
            "       [--control-vector FNAME[,...]] [--control-vector-scaled FNAME:SCALE[,...]]\n"
            "       [--control-vector-layer-range START END]   (Qwen3.5-core models)\n"
@@ -313,8 +313,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 out.embedding_residency = ninfer::EmbeddingResidency::Device;
             } else if (residency == "host") {
                 out.embedding_residency = ninfer::EmbeddingResidency::Host;
+            } else if (residency == "file") {
+                out.embedding_residency = ninfer::EmbeddingResidency::File;
             } else {
-                throw std::invalid_argument("--embedding-residency must be device or host");
+                throw std::invalid_argument("--embedding-residency must be device, host or file");
             }
         } else if (ninfer::product::switch_option(option, "mtp-experts-q4",
                                                    [&](bool on) { out.mtp_experts_q4 = on; })) {

@@ -71,6 +71,59 @@ void file_set_and_bindings() {
             "selected parent deduplication or residency failed");
 }
 
+// A File parameter stays in the artifact's files: binding validates it and the plan places no
+// storage or reads for it.
+void file_residency_binding() {
+    Fixture fixture;
+    fixture.write(true);
+    Reader reader(fixture.entry);
+    Binder binder(reader);
+    const auto reference = binder.parameter("matrix", {2, 130}, Residency::File);
+    require(reference.residency == Residency::File && reference.binding.parts.size() == 1 &&
+                reference.binding.elements == 260,
+            "File residency changed the parameter binding");
+    Binding invalid;
+    invalid.parts.push_back({reader.find("unused"), 0, 64});
+    invalid.elements = 64;
+    rejects([&] { (void)binder.binding("unused", invalid, {64}, Residency::File); },
+            "File binding accepted an unknown selected encoding");
+    auto plan = std::move(binder).finish();
+    require(plan.device_objects.empty() && plan.host_objects.empty() &&
+                plan.mapped_objects.empty() && plan.pinned_objects.empty() &&
+                plan.device_capacity(0) == 0 && plan.pinned_capacity_bytes == 0 &&
+                plan.mapped_capacity_bytes == 0 && plan.prior_read_bytes == 0 &&
+                plan.owned_value_bytes == 0,
+            "File residency created materialized bytes");
+}
+
+void read_only_range_mapping() {
+    Fixture fixture;
+    fixture.write(true);
+#ifndef _WIN32
+    MappedRange asset;
+#endif
+    {
+        Reader reader(fixture.entry);
+#ifdef _WIN32
+        require(!reader.can_map_range(0, 5), "Windows reported a mapped range");
+        require(!reader.map_range(0, 5), "Windows returned a mapped range");
+#else
+        require(reader.can_map_range(0, 5), "single-file range was not mappable");
+        asset = reader.map_range(0, 5);
+        require(static_cast<bool>(asset) && asset.bytes == 5, "single-file range did not map");
+        require(std::memcmp(asset.data.get(), "hello", 5) == 0,
+                "mapped range returned other bytes");
+#endif
+        require(!reader.can_map_range(256, 528), "cross-file range reported mappable");
+        require(!reader.map_range(256, 528), "cross-file range was mapped");
+        rejects([&] { (void)reader.map_range(1344, 1); }, "out-of-range mapping accepted");
+    }
+#ifndef _WIN32
+    require(std::memcmp(asset.data.get(), "hello", 5) == 0,
+            "mapped range did not outlive its Reader");
+#endif
+}
+
 // An object in column tiles keeps no row together, so it binds only for a model whose products
 // read the tiles (Binder::read_column_tiles): any other would read other values as its rows.
 void column_tiles_binding() {
@@ -522,6 +575,8 @@ void overlays() {
 int main(int argc, char** argv) {
     try {
         file_set_and_bindings();
+        file_residency_binding();
+        read_only_range_mapping();
         column_tiles_binding();
         geometry_and_views();
         concurrent_direct_reads();

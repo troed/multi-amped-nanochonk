@@ -184,6 +184,7 @@ int main(int argc, char** argv) {
         fill_cuda_environment(env, options.device);
         env.load   = engine.load_summary();
         env.memory = engine.memory_summary();
+        env.embedding_residency = engine.options().embedding_residency;
         env.prefill_chunk = engine.options().prefill_chunk;
         ninfer::bench::record_decode_route(env, engine.options(), tests);
 

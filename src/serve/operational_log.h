@@ -3,6 +3,7 @@
 #include "ninfer/types_fwd.h"
 #include "serve/request_events.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -37,6 +38,9 @@ render_tool_call_fallback(const RequestLogContext& context, const GenerationOutc
 [[nodiscard]] OperationalRecord render_response_failure(std::uint64_t request_id,
                                                         const RequestFailure& failure);
 [[nodiscard]] OperationalRecord render_throughput(const ThroughputReport& report);
+// The startup line naming a host or file-backed token embedding; empty for device or auto.
+[[nodiscard]] std::string render_embedding_residency(ninfer::EmbeddingResidency residency,
+                                                    std::size_t staging_bytes);
 
 // Process-wide switch for colouring the operational stats lines. The serve sets this
 // from --log-colours (default off) before logging starts; the [timestamp] [level]
