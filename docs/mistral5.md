@@ -2,8 +2,8 @@
 
 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 is Mistral and NVIDIA's 95.2B model with 6.7B active parameters. NInfer runs this Nano geometry
-on one CUDA GPU, or with its host or disk experts divided over several
-([expert parallelism](#expert-parallelism)). The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
+on one CUDA GPU, or over several with dense tensor parallelism and its experts in device, host or
+disk memory ([expert parallelism](#expert-parallelism)). The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
 contains the language model, Tekken v15 tokenizer, chat template, Pixtral image encoder and
 one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
 applies. [Flash 422B-A24B Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
@@ -283,7 +283,15 @@ verification needs more experts than a step, and a smaller GPU cache misses more
 44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding
 hidden state, has its own sparse attention cache, and shares the target embedding. It drafts through
 a Q4_0 copy of the output matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head`
-takes the BF16 matrix instead, as an artifact without the copy does. `--spec mtp --draft-tokens N`
+takes the BF16 matrix instead, as an artifact without the copy does. Under dense tensor parallelism
+(`--tensor-parallel` with several devices), the Q4_0 proposal head is divided in the same row
+shares as the target output head: each draft step broadcasts the BF16 hidden state from rank 0,
+each rank projects its Q4_0 rows at one token on the AllowA8 vector route, and rank 0 gathers the
+BF16 logits before the argmax. Rank 0's dense-weight accounting drops by the rows it gives away,
+each other rank accounts its own proposal-head rows, and each peer's workspace accounts its
+head-projection workspace and hidden-state receive buffer. A single device or a non-dense
+multi-device load keeps the whole stored proposal head on rank 0; `--full-draft-head` and artifacts
+without the copy draft through the target head. `--spec mtp --draft-tokens N`
 takes one to three drafts; [two were fastest](#measurements). With `--adaptive-mtp` each round
 drafts one to `--draft-tokens`, the width with the most committed tokens a second by the drafts'
 measured survival and the measured round times
@@ -582,8 +590,14 @@ predict a gain across prompts and hosts.
 ## Expert parallelism
 
 `--tensor-parallel` divides the 512 routed experts of every layer, the MTP block's included, over
-the GPUs that `--devices` names. The experts stay on the GPUs (`--expert-residency device`) or in
-RAM or the files (`host`, `disk`):
+the GPUs that `--devices` names. With several devices it also divides the dense target layers over
+them: GDN key heads, attention query heads, and shared and dense MLP rows follow the GPUs in
+proportion to `--tensor-split`, as do the target output head rows and, when the stored Q4_0 copy
+is used, the proposal-head rows. The MTP block's dense attention and FFN and the router stay on
+rank 0, while its routed experts divide as the layers' do. Each rank's dense-weight accounting
+counts its selected proposal-head pieces when the stored Q4_0 copy is used, and the startup log
+reports those per-rank weights. The experts stay on the GPUs
+(`--expert-residency device`) or in RAM or the files (`host`, `disk`):
 
 ```bash
 ninfer "$model" --devices 0,1 --tensor-parallel --expert-residency host \
@@ -594,8 +608,11 @@ With host or disk experts, each GPU serves one range of experts with transfer ba
 and a copy stream of its own, and copies its misses from pinned RAM or the file. With device
 experts, each GPU holds its share of every layer's experts: a run of consecutive experts
 (`--expert-placement contiguous`, the default), or with `hot` each layer's most routed experts on
-the first GPU, ranked by the `--expert-profile` counts or the artifact's embedded counts. The first
-GPU holds the other weights, the context and the head. It routes each call and sends the tokens'
+the first GPU, ranked by the `--expert-profile` counts or the artifact's embedded counts. Rank 0
+holds the router, the MTP block's dense attention and FFN, and the MTP attention cache; under
+dense tensor parallelism every rank also keeps the target attention caches, and the other dense
+target weights and the head rows are divided over the GPUs, while without it rank 0 holds the
+context and those weights whole. It routes each call and sends the tokens'
 768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
 are those of one GPU, bit for bit. The start log names each GPU's experts. `--tensor-split` sets
@@ -611,6 +628,10 @@ Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round 
 so a narrower `--prefill-chunk` can change the answer to a prompt longer than its chunk. With the
 same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
 6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
+Under dense tensor parallelism the reduced rank-0 footprint can let the automatic prompt-chunk
+memory fit choose a wider chunk than it would otherwise (1536 rows instead of 768 on the
+production three-GPU split); as with any wider `--prefill-chunk`, this can change greedy answers
+on prompts longer than the narrower chunk, and `--prefill-chunk 768` pins the narrower chunk.
 
 Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
 answer is the same:
@@ -808,9 +829,11 @@ and off by default, a prompt's products of the text layers' matrices round the w
 the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
 which keep their FP16 tensor cores, and the A100 class and cards whose
 [profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
-The first device runs the dense products, including with expert parallelism. The
-routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
-int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
+With dense tensor parallelism, calls of up to 64 tokens divide the dense products over the GPUs
+as described under [Expert parallelism](#expert-parallelism); wider calls and configurations
+without dense tensor parallelism run them on the first device. `--fast-prefill` is not supported
+with `--tensor-parallel`. The routed experts run as E4M3 products on a card with E4M3 tensor cores
+(sm_89, Blackwell) and as int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to 16 tokens multiplies the matrices that share an input in one kernel. On a card

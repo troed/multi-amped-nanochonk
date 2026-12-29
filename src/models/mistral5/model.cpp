@@ -364,8 +364,8 @@ void validate_embedding_owner(EmbeddingResidency embedding,
     }
 }
 
-bool rank0_device_binding(std::string_view name, bool mtp, bool draft_head, bool vision,
-                          bool stream_vision, EmbeddingResidency embedding) {
+bool rank0_device_binding(std::string_view name, bool mtp, bool vision, bool stream_vision,
+                          EmbeddingResidency embedding) {
     if (name.find("/experts/w1") != std::string_view::npos ||
         name.find("/experts/w2") != std::string_view::npos) {
         return false;
@@ -374,7 +374,6 @@ bool rank0_device_binding(std::string_view name, bool mtp, bool draft_head, bool
     if (name.starts_with("vision/")) {
         return vision && !(stream_vision && streamed_vision_block_binding(name));
     }
-    if (name == "proposal/head") { return mtp && draft_head; }
     if (name.starts_with("text/")) {
         return name != "text/tok_embeddings/weight" || embedding == EmbeddingResidency::Device;
     }
@@ -392,7 +391,7 @@ std::vector<std::uint64_t> dense_weight_bytes_as(const artifact::Reader& reader,
     // even when bound to several pieces.
     std::unordered_set<std::size_t> counted;
     for (const auto& [name, binding] : reader.directory().bindings) {
-        if (!rank0_device_binding(name, mtp, draft_head, vision, stream_vision, embedding)) {
+        if (!rank0_device_binding(name, mtp, vision, stream_vision, embedding)) {
             continue;
         }
         for (const auto& part : binding.parts) {
@@ -455,6 +454,14 @@ std::vector<std::uint64_t> dense_weight_bytes_as(const artifact::Reader& reader,
             if (replicated[rank].insert(object.index).second) {
                 bytes[rank] += geometry.bytes;
             }
+        }
+    }
+    if (mtp && draft_head) {
+        const auto selections = draft_head_selections(reader, shares, vocab, G::hidden);
+        const auto object     = binding_object_for(reader, "proposal/head");
+        const auto& geometry  = reader.geometry(object);
+        for (std::size_t rank = 0; rank < shares.size(); ++rank) {
+            bytes[rank] += artifact::selected_geometry(geometry, selections[rank]).bytes;
         }
     }
     return bytes;
@@ -852,11 +859,19 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         }
     }
     std::optional<artifact::ParameterReference> drafts;
+    std::vector<artifact::ObjectHandle> draft_head_handles;
     if (mtp && draft_head) {
-        drafts = binder.parameter("proposal/head", {vocab, hidden}, artifact::Residency::Device);
         if (dense_ranks) {
-            const auto object = drafts->binding.parts.front().object;
-            add_rank_bytes(0, object, reader.geometry(object).bytes);
+            const auto selections = draft_head_selections(reader, out.shares, vocab, hidden);
+            const auto object     = binding_object_for(reader, "proposal/head");
+            draft_head_handles.reserve(dense_ranks);
+            for (std::size_t rank = 0; rank < dense_ranks; ++rank) {
+                const auto handle = binder.select_device(object, selections[rank], rank);
+                add_rank_bytes(rank, handle, binder.geometry(handle).bytes);
+                draft_head_handles.push_back(handle);
+            }
+        } else {
+            drafts = binder.parameter("proposal/head", {vocab, hidden}, artifact::Residency::Device);
         }
     }
     if (dense_ranks) {
@@ -1082,6 +1097,36 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
+    if (!draft_head_handles.empty()) {
+        if (!out.mtp) {
+            throw artifact::ArtifactError(
+                "Mistral 5 dense tensor parallelism: proposal/head loaded without an MTP block; "
+                "pass --full-draft-head to draft with the target head instead");
+        }
+        out.mtp->head_shares.resize(draft_head_handles.size());
+        for (std::size_t rank = 0; rank < draft_head_handles.size(); ++rank) {
+            try {
+                const auto& parent = out.backing.device_parent(draft_head_handles[rank]);
+                const std::uint64_t rows = std::uint64_t(out.shares[rank].head_end -
+                                                         out.shares[rank].head_begin);
+                if (parent.data == nullptr || parent.geometry.shape.size() != 2 ||
+                    parent.geometry.shape[0] != rows ||
+                    parent.geometry.shape[1] != std::uint64_t(hidden) ||
+                    parent.geometry.elements != rows * std::uint64_t(hidden)) {
+                    throw std::runtime_error("the materialized piece has another geometry");
+                }
+                WeightView view;
+                view.shape = {rows, std::uint64_t(hidden)};
+                view.parts.push_back({&parent, 0, parent.geometry.elements});
+                out.mtp->head_shares[rank] = native_weight(view);
+            } catch (const std::exception& error) {
+                throw artifact::ArtifactError(
+                    "Mistral 5 dense tensor parallelism: proposal/head piece on rank " +
+                    std::to_string(rank) + " cannot form a native weight (" + error.what() +
+                    "); pass --full-draft-head to draft with the target head instead");
+            }
+        }
+    }
     if (dense_ranks) {
         for (std::size_t rank = 0; rank < dense_ranks; ++rank) {
             for (std::size_t i = 0; i < out.layers.size(); ++i) {
@@ -1137,6 +1182,61 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
 }
 
 } // namespace
+
+std::vector<artifact::ObjectSelection> draft_head_selections(
+    const artifact::Reader& reader, std::span<const TensorShare> shares,
+    std::uint64_t rows, std::uint64_t columns) {
+    const auto fail = [](std::string_view why) {
+        return artifact::ArtifactError(
+            "Mistral 5 dense tensor parallelism: proposal/head " + std::string(why) +
+            "; pass --full-draft-head to draft with the target head instead");
+    };
+    try {
+        const auto& bindings = reader.directory().bindings;
+        const auto found     = bindings.find("proposal/head");
+        if (found == bindings.end()) { throw fail("is not bound"); }
+        const auto& binding = found->second;
+        const std::array<std::uint64_t, 2> shape{rows, columns};
+        const auto elements = weight_element_count(std::span<const std::uint64_t>(shape));
+        if (binding.parts.size() != 1 || binding.parts.front().begin != 0 ||
+            binding.parts.front().end != elements || binding.elements != elements) {
+            throw fail("must be one binding part covering the " + std::to_string(rows) + "x" +
+                       std::to_string(columns) + " head");
+        }
+        const auto object    = binding.parts.front().object;
+        const auto& geometry = reader.geometry(object);
+        if (geometry.shape.size() != 2 || geometry.shape[0] != rows ||
+            geometry.shape[1] != columns) {
+            throw fail("is not a " + std::to_string(rows) + "x" + std::to_string(columns) +
+                       " matrix");
+        }
+        const SplitFieldSpec spec{"proposal/head", SplitStorage::Matrix, true, rows, columns,
+                                  SplitDomain::Head, 1};
+        std::vector<artifact::ObjectSelection> out;
+        out.reserve(shares.size());
+        for (const auto& share : shares) {
+            if (share.head_begin < 0 || share.head_end <= share.head_begin ||
+                std::uint64_t(share.head_end) > rows) {
+                throw fail("cannot follow a head share outside the stored head");
+            }
+            const auto selection =
+                split_selection(spec, geometry, std::uint64_t(share.head_begin),
+                                std::uint64_t(share.head_end), "proposal/head");
+            (void)artifact::selected_geometry(geometry, selection);
+            out.push_back(selection);
+        }
+        return out;
+    } catch (const artifact::ArtifactError& error) {
+        const std::string text = error.what();
+        if (text.find("proposal/head") != std::string::npos &&
+            text.find("--full-draft-head") != std::string::npos) {
+            throw;
+        }
+        throw fail(text);
+    } catch (const std::exception& error) {
+        throw fail(error.what());
+    }
+}
 
 std::size_t Model::rank_weight_bytes(std::size_t rank) const {
     return static_cast<std::size_t>(rank_bytes.at(rank));

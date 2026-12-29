@@ -13,18 +13,22 @@ mirror of upstream's README.
 
 Reference measurements on three NVIDIA RTX A2000 12 GB cards (`sm_86`) with host-resident experts,
 greedy `temperature=0`, fresh prompts and medians of three runs. The historical columns are a matched
-comparison; the 2026-12-27 column is a separate fork-only run with a later build and preset. MTP is off.
+comparison and ran without MTP; the 2026-12-27 and 2026-12-29 columns are separate fork-only runs
+with later builds and presets. The 2026-12-29 column uses the production preset with automatic MTP
+(two drafts a round) and the divided proposal head.
 
-| Measurement | Raw upstream | Fork, earlier run | Fork, 2026-12-27 |
-|---|---:|---:|---:|
-| Short-prompt decode (tok/s) | 36.92 | 62.24 | 62.51 |
-| Prompt prefill, ~2,866 tokens (tok/s) | 1,396.23 | 1,492.95 | 1,689.71 |
-| Three-request aggregate (tok/s) | 57.40 | 86.51 | 95.20 |
-| Three-request per-request (tok/s) | 24.96 | 40.05 | 39.52 |
-| Three-request wall time (s) | 6.69 | 4.44 | 4.03 |
-| Shared context capacity (tokens) | 786,432 | 786,432 | 786,432 |
+| Measurement | Raw upstream | Fork, earlier run | Fork, 2026-12-27 | Fork, 2026-12-29 |
+|---|---:|---:|---:|---:|
+| Short-prompt decode (tok/s) | 36.92 | 62.24 | 62.51 | 76.40 |
+| Prompt prefill, ~2,866 tokens (tok/s) | 1,396.23 | 1,492.95 | 1,689.71 | 1,543.65 |
+| Three-request aggregate (tok/s) | 57.40 | 86.51 | 95.20 | 73.20 |
+| Three-request per-request (tok/s) | 24.96 | 40.05 | 39.52 | 34.44 |
+| Three-request wall time (s) | 6.69 | 4.44 | 4.03 | 5.25 |
+| Shared context capacity (tokens) | 786,432 | 786,432 | 786,432 | 786,432 |
 
-Shared context capacity is reported KV capacity, not a throughput measurement.
+Shared context capacity is reported KV capacity, not a throughput measurement. On the 2026-12-29
+build, freeing rank-0 proposal-head memory widens the automatic prompt chunk from 768 to 1536 rows;
+`--prefill-chunk 768` pins the earlier chunk and its greedy answers.
 
 ## Changes in Multi-Amped NanoChonk
 
@@ -45,14 +49,16 @@ Shared context capacity is reported KV capacity, not a throughput measurement.
 - **Optional file-backed token embedding.** `--embedding-residency file` stages Mistral 5 Nano's
   1.5 GiB token table from the artifact in bounded buffers instead of host RAM, saving about 1.5 GiB
   of host RSS with identical output. `auto` selects it beside host or disk experts when mapping is
-  available and MTP is off.
+  available and the resolved speculative backend is not MTP; the production preset sets `file`
+  explicitly alongside automatic MTP.
 - **Model server metrics.** `/metrics` reports `ninfer:model_prefill_tokens_per_second`,
   `ninfer:model_decode_tokens_per_second`, `ninfer:model_requests_running` and
   `ninfer:model_requests_waiting` per served model.
-- **Dense tensor parallelism.** With `--tensor-parallel`, Mistral 5 Nano splits its dense GDN
-  heads, attention query heads, shared/MLP rows and head rows across the GPUs for calls up to 64
-  tokens; longer prompts, MTP and vision run on the first GPU. This is the configuration used by
-  our three-card production preset.
+- **Dense tensor parallelism and divided proposal head.** With `--tensor-parallel`, Mistral 5 Nano
+  splits its dense target GDN heads, attention query heads, shared/MLP rows, target head rows and
+  stored Q4_0 proposal-head rows across the GPUs; calls up to 64 tokens and each MTP draft step use
+  those shares, while the MTP block's own attention/FFN and vision stay on the first GPU and longer
+  target calls run whole there. This is the configuration used by our three-card production preset.
 - **Selected upstream changes.** Selected upstream fixes and performance changes are integrated as
   they are reviewed and ported. Upstream's current documentation may describe changes not present
   in this fork.
@@ -63,7 +69,7 @@ This is the production preset used on our three-card host:
 
 ```ini
 ; Production NInfer router preset for the 3-GPU setup (GPUs 0,1,2; GPU2 also serves starfleet).
-; Mistral runs without MTP: the fixed-prompt C=3 comparison gave higher aggregate and per-request decode.
+; Mistral runs with automatic MTP (two drafts a round) from the stored Q4_0 proposal head.
 ; Switch models by requesting their public model id; models-max 1 unloads the idle model first.
 
 [Mistral-5-Nano]

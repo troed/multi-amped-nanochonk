@@ -10,6 +10,8 @@
 // 1792, 2304, 2560, 2816); the row counts end in part of a warp's rows.
 // Gate and up of two formats (a mixed-format GGUF's Gemma 4 MLP): gate's FP32 rows, then up's rows
 // times their GELU, equal the CPU's rows and GeGLU and, in one format, the fused middles.
+// A Q4_0 row piece selected for a tensor-parallel head, built through native_weight from local
+// geometry, equals those rows of the full weight's T=1 AllowA8 projection bit for bit.
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -17,6 +19,8 @@
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "core/weight_view.h"
+#include "ninfer/ops/linear.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -32,6 +36,7 @@
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -441,6 +446,93 @@ void apart_case(const char* gate_name, QType gate_format, const char* up_name, Q
     require(wrong_fused == 0, "gate and up apart differ from their parent's fused GeGLU");
 }
 
+// Odd Q4_0 row pieces {23, 24, 23} of 70 rows at Nano/Flash hidden sizes, each materialized as its
+// own native Weight through WeightView/WeightParent local geometry, equal the full weight's T=1
+// AllowA8 linear on the same input bit for bit: what a dense tensor-parallel head share computes.
+void row_piece_case(int k, std::mt19937& rng) {
+    constexpr int kRows             = 70;
+    constexpr int kShares[]         = {23, 24, 23};
+    const auto block                = gguf_block_shape(QType::GGUF_Q4_0);
+    const std::int64_t row_bytes    = std::int64_t(k / block.elements) * block.bytes;
+    const auto host                 = random_blocks(QType::GGUF_Q4_0, kRows, k, rng);
+    DeviceBuffer d_full(host.size() + 256);
+    check(cudaMemset(d_full.p, 0, host.size() + 256), "zero the full weight");
+    d_full.copy_from_host(host.data(), host.size());
+
+    Weight full;
+    full.qtype   = QType::GGUF_Q4_0;
+    full.layout  = QuantLayout::GgufBlocks;
+    full.qdata   = d_full.p;
+    full.payload = d_full.p;
+    full.n = full.shape[0] = full.padded_shape[0] = kRows;
+    full.k = full.shape[1] = full.padded_shape[1] = k;
+    full.ndim       = 2;
+    full.group_size = static_cast<std::uint32_t>(block.elements);
+    full.group      = block.elements;
+
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> x(static_cast<std::size_t>(k));
+    for (auto& v : x) { v = __float2bfloat16(2.0f * normal(rng)); }
+    DeviceBuffer d_x(x.size() * sizeof(__nv_bfloat16));
+    d_x.copy_from_host(x.data(), d_x.bytes);
+    const Tensor input(d_x.p, DType::BF16, {k, 1});
+
+    DeviceBuffer d_full_out(static_cast<std::size_t>(kRows) * sizeof(__nv_bfloat16));
+    Tensor full_out(d_full_out.p, DType::BF16, {kRows, 1});
+    const std::size_t full_capacity = ops::linear_workspace_capacity_bytes(
+        QType::GGUF_Q4_0, kRows, k, ops::LinearPolicy::AllowA8, 1, 1);
+    WorkspaceArena full_workspace(std::max<std::size_t>(full_capacity, 256));
+    ops::linear(input, full, full_out, ops::LinearPolicy::AllowA8, full_workspace, nullptr);
+    check(cudaDeviceSynchronize(), "the full-weight projection");
+    std::vector<std::uint16_t> full_bits(static_cast<std::size_t>(kRows));
+    d_full_out.copy_to_host(full_bits.data(), full_bits.size() * sizeof(std::uint16_t));
+
+    std::size_t wrong = 0;
+    int begin         = 0;
+    for (const int share : kShares) {
+        const int end            = begin + share;
+        const std::size_t offset = static_cast<std::size_t>(begin) * row_bytes;
+        const std::size_t bytes  = static_cast<std::size_t>(share) * row_bytes;
+        DeviceBuffer d_piece(bytes + 256);
+        check(cudaMemset(d_piece.p, 0, bytes + 256), "zero a row piece");
+        d_piece.copy_from_host(host.data() + offset, bytes);
+
+        const std::uint64_t local_shape[2] = {static_cast<std::uint64_t>(share),
+                                              static_cast<std::uint64_t>(k)};
+        WeightParent parent;
+        parent.geometry = weight_geometry(QType::GGUF_Q4_0, QuantLayout::GgufBlocks,
+                                          std::span<const std::uint64_t>(local_shape, 2), 1);
+        parent.data = static_cast<const std::byte*>(d_piece.p);
+        WeightView view;
+        view.shape = {static_cast<std::uint64_t>(share), static_cast<std::uint64_t>(k)};
+        view.parts = {WeightRegion{&parent, 0, parent.geometry.elements}};
+        const Weight piece = native_weight(view);
+        require(piece.qtype == QType::GGUF_Q4_0 && piece.layout == QuantLayout::GgufBlocks &&
+                    piece.n == share && piece.k == k && piece.qdata == d_piece.p,
+                "a Q4_0 row piece native Weight differs from its piece");
+
+        const std::size_t capacity = ops::linear_workspace_capacity_bytes(
+            QType::GGUF_Q4_0, share, k, ops::LinearPolicy::AllowA8, 1, 1);
+        WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+        DeviceBuffer d_piece_out(static_cast<std::size_t>(share) * sizeof(__nv_bfloat16));
+        Tensor piece_out(d_piece_out.p, DType::BF16, {share, 1});
+        ops::linear(input, piece, piece_out, ops::LinearPolicy::AllowA8, workspace, nullptr);
+        check(cudaDeviceSynchronize(), "a row-piece projection");
+        std::vector<std::uint16_t> got(static_cast<std::size_t>(share));
+        d_piece_out.copy_to_host(got.data(), got.size() * sizeof(std::uint16_t));
+        for (int r = 0; r < share; ++r) {
+            wrong += got[static_cast<std::size_t>(r)] !=
+                             full_bits[static_cast<std::size_t>(begin + r)]
+                         ? 1
+                         : 0;
+        }
+        begin = end;
+    }
+    std::cout << "  row piece Q4_0 rows " << kRows << " k " << k << " splits 23/24/23: " << wrong
+              << " BF16 values differ\n";
+    require(wrong == 0, "a selected Q4_0 row piece differs from the full weight's rows");
+}
+
 } // namespace
 
 int main() {
@@ -503,6 +595,7 @@ int main() {
                 }
             }
         }
+        for (const int k : {3072, 5632}) { row_piece_case(k, rng); }
         std::cout << "gguf_vector_rows: OK\n";
         return 0;
     } catch (const std::exception& error) {
