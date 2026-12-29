@@ -57,6 +57,32 @@ Shared context capacity is reported KV capacity, not a throughput measurement.
   they are reviewed and ported. Upstream's current documentation may describe changes not present
   in this fork.
 
+## Our preset
+
+This is the production preset used on our three-card host:
+
+```ini
+; Production NInfer router preset for the 3-GPU setup (GPUs 0,1,2; GPU2 also serves starfleet).
+; Mistral runs without MTP: the fixed-prompt C=3 comparison gave higher aggregate and per-request decode.
+; Switch models by requesting their public model id; models-max 1 unloads the idle model first.
+
+[Mistral-5-Nano]
+model = /path/to/ninfer-models/nemochonk/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP-overlay.ninfer
+devices = 0,1,2
+tensor-parallel = true
+expert-residency = host
+embedding-residency = file
+expert-fxs = true
+expert-dma-share = auto
+max-context = 262144
+max-concurrency = 3
+kv-dtype = rk4v4-e8
+prefill-chunk = 3072
+vision = true
+vision-residency = overlay
+load-on-startup = true
+```
+
 ## Documentation and license
 
 - [Mistral 5 Nano guide and quick start](docs/mistral5.md#run)
