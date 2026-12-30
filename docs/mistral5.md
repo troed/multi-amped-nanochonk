@@ -616,9 +616,13 @@ context and those weights whole. It routes each call and sends the tokens'
 768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
 of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
 are those of one GPU, bit for bit. The start log names each GPU's experts. `--tensor-split` sets
-the shares. The [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
-uses cache room and the measured bandwidth of the copies the split needs. The first GPU must
-hold at least one expert. Each GPU's delivery also leaves a share of a decode or verification
+the shares. Without it, the [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+uses the layer routing profile (the built-in Mistral 5 counts or `--expert-profile`), each GPU's
+cache room and layer-bank slot cost, and the measured bandwidth of the copies the split needs:
+its contiguous ranges minimize the largest expected cache-miss copy time plus rank 0's fixed
+non-expert work, so faster links and larger caches take more experts and rank 0 takes fewer.
+Without a profile it falls back to cache room and measured copy bandwidth alone. The first GPU
+must hold at least one expert. Each GPU's delivery also leaves a share of a decode or verification
 call's misses to CPU threads, as on one GPU (`--expert-dma-share`, default `auto`): each GPU has a
 pool of its own on cores of its own. The pools share the threads one GPU's pool takes alone (the
 default, or `--expert-cpu-threads`), as evenly as they go; a GPU left without a thread copies all

@@ -791,14 +791,22 @@ MTP block's dense attention, FFN and cache, and Vision stay on rank 0.
   its experts (tables of those alone, local ids from `moe_local_experts`): its own layer banks and
   device cache, filled over its own bus. Without `--tensor-split` the device families size the
   shares by each card's copy bandwidth within its free memory (`models::default_expert_split`).
-  DeepSeek and Nano size them once the deliveries are about to start, so that every rank's misses take the
-  same time over its bus (`delivery_shares`): rank r's cache holds `room_r` bytes of its share
-  (its free memory beside the delivery's tables and the launch reserve, DeepSeek's 320 MiB with CUDA
-  graphs and 64 MiB without, Nano's 512 MiB; rank 0's beside the model, its caches and workspace) and its bus copies the rest
-  at `bus_r` (a pinned host copy measured at startup, `rank_host_copy_bandwidth`), so with `B` bytes
-  of experts in all each rank takes `(room_r + t * bus_r) / B` with
-  `t = (B - sum room) / sum bus`. Rank 0, which also holds the model, takes fewer experts; when the
-  caches together hold every expert the shares follow the cards' copy bandwidth within that room.
+  DeepSeek sizes its shares once the deliveries are about to start, so that every rank's misses
+  take the same time over its bus (`delivery_shares`): rank r's cache holds `room_r` bytes of its
+  share (its free memory beside the delivery's tables and the launch reserve, 320 MiB with CUDA
+  graphs and 64 MiB without; rank 0's beside the model, its caches and workspace) and its bus
+  copies the rest at `bus_r` (a pinned host copy measured at startup,
+  `rank_host_copy_bandwidth`), so with `B` bytes of experts in all each rank takes
+  `(room_r + t * bus_r) / B` with `t = (B - sum room) / sum bus`. Rank 0, which also holds the
+  model, takes fewer experts; when the caches together hold every expert the shares follow the
+  cards' copy bandwidth within that room. Nano uses the same room and bus fallback without a
+  routing profile; with one (the built-in Mistral 5 counts or `--expert-profile`),
+  `models::mistral5::plan_expert_ranges` instead chooses contiguous ranges that minimize the
+  largest expected cache-miss copy time at the measured bus speeds plus rank 0's fixed non-expert
+  work (its router and combine, MTP dense path and sampling, counted as a sixteenth of the
+  profile's routes): each rank's cache primes its highest-count owned (layer, expert) pairs after
+  its two layer banks' slot cost and, under FXS, the prime reserve. `--tensor-split` bypasses
+  both planners.
   A first weight of 0 (`split_experts`, DeepSeek only) leaves rank 0 without routed experts, a
   delivery and layer banks: it routes, exchanges and runs the shared expert. A rank whose cache has a
   fixed size and holds every expert of its share reads them all at startup

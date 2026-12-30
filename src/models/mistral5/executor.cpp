@@ -16,6 +16,7 @@
 #include "core/vmm.h"
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
+#include "models/mistral5/expert_plan.h"
 #include "models/mistral5/kernels.h"
 
 #include "ninfer/ops/argmax.h"
@@ -1531,15 +1532,63 @@ struct Core {
             };
             const auto free = rank_free_bytes(device);
             std::vector<double> room(device.size());
+            // The profile planner models each delivery's actual cache room, which does not
+            // reserve rank 0's eighth; that reservation only shapes the fallback share weights.
+            std::vector<double> planner_room(device.size());
             for (std::size_t r = 0; r < device.size(); ++r) {
                 const std::uint64_t peer = own(r);
                 // Rank 0 keeps an eighth of its memory for the prompt's spans and workspace.
                 const std::uint64_t keep = r ? peer : peer + free[0] / 8;
+                const double held = options.expert_cache_bytes ? double(*options.expert_cache_bytes)
+                                    : free[r] > peer            ? double(free[r] - peer)
+                                                                : 0.0;
+                planner_room[r] = held;
                 room[r] = options.expert_cache_bytes ? double(*options.expert_cache_bytes)
                           : free[r] > keep           ? double(free[r] - keep)
                                                      : 0.0;
             }
             const double all = double(expert_slot()) * experts * double(model.banks.size());
+            if (options.profile && options.profile->size() == model.banks.size()) {
+                std::uint64_t total_routes = 0;
+                bool shape = true;
+                for (const auto& layer : *options.profile) {
+                    if (layer.size() != std::size_t(experts)) {
+                        shape = false;
+                        break;
+                    }
+                    total_routes +=
+                        std::accumulate(layer.begin(), layer.end(), std::uint64_t{0});
+                }
+                const std::uint64_t slot = expert_slot();
+                if (shape && total_routes > 0 && slot > 0) {
+                    std::vector<double> base_slots(device.size());
+                    for (std::size_t r = 0; r < device.size(); ++r) {
+                        base_slots[r] = planner_room[r] > 0.0 ? planner_room[r] / double(slot)
+                                                              : 0.0;
+                    }
+                    // Each delivery holds two layer banks of the experts it owns; an expert per
+                    // layer in a rank's range spends two slots beside its persistent cache.
+                    constexpr std::uint32_t kBankSlotsPerExpert = 2;
+                    // Rank 0 also runs the router/combine, the MTP dense path and sampling;
+                    // profile-trace decode puts that fixed work near a sixteenth of the profile's
+                    // routed mass in copy-equivalent units. The planner subtracts it from rank
+                    // 0's share so the ranks' critical paths meet together. 1/16 evened decode
+                    // and concurrent SM utilization across the three GPUs best and gained 5-10%
+                    // on 10k-token prefill; 1/32 (145/234/133 experts) traded that evenness and
+                    // long-prefill gain for a neutral concurrent aggregate.
+                    constexpr double kRank0FixedRouteShare = 1.0 / 16.0;
+                    std::vector<double> fixed(device.size(), 0.0);
+                    fixed[0] = kRank0FixedRouteShare * double(total_routes);
+                    const auto ends = plan_expert_ranges(
+                        experts, *options.profile, base_slots, kBankSlotsPerExpert,
+                        rank_host_copy_bandwidth(device), fixed, options.expert_fxs);
+                    for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
+                        ranges.emplace_back(std::uint32_t(ends[r]),
+                                            std::uint32_t(ends[r + 1]));
+                    }
+                    return;
+                }
+            }
             // The marginal benefit of cache room grows with the room a rank already has: its hit
             // rate is higher, so an extra slot saves more copies. Lift each room by 3/8 of its
             // deviation from the mean (the sum is unchanged, so the bus shares stay the same).

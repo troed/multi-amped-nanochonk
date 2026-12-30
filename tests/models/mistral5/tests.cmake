@@ -6,6 +6,10 @@ ninfer_add_test(ninfer_mistral5_dense_shares_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dense_shares.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_mistral5_expert_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_plan.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_mistral5_draft_head_split_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_head_split.cpp"
   LIBRARIES ninfer_model_loading)
