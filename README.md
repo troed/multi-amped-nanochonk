@@ -35,6 +35,9 @@ build, freeing rank-0 proposal-head memory widens the automatic prompt chunk fro
 - **Host-expert placement.** Profile-ordered pinned host placement and exclusive VRAM↔host expert
   slots with `--expert-fxs`. The slot pool protects nine tenths of its cache slots, keeps empty host
   chunks pinned for reuse, and biases expert delivery toward the rank with the largest cache.
+  After two quiet narrow passes the two layer banks are lent as duplicate device slots of
+  host-resident experts, avoiding D2H victim writes on narrow FXS misses while wide calls reclaim
+  the banks for next-layer prefetch.
 - **Prompt and expert exchange overlap.** Peer expert delivery and reply receipt overlap
   computation; peer products are written directly into rank 0, small stage-link payloads are written
   directly between cards, and one-kernel exchanges skip publish fences.

@@ -822,7 +822,7 @@ struct ExpertDelivery::Impl {
         // A narrow call routes fewer than half a layer's experts, so one lent bank whose slots
         // number at least that many always has a slot for a miss that its call does not route.
         bank_lent.assign(bank_count, 0);
-        if (options.lend_banks && !options.fxs && 2 * (bank_bytes / slot_bytes) >= max_experts) {
+        if (options.lend_banks && 2 * (bank_bytes / slot_bytes) >= max_experts) {
             per_bank = std::uint32_t(bank_bytes / slot_bytes);
             lent_slots.resize(std::size_t(per_bank) * bank_count);
             for (auto& slot : lent_slots) { slot.written.assign(slot_offset.size(), 0); }
@@ -2418,10 +2418,24 @@ struct ExpertDelivery::Impl {
             // A wide call reads a lent slot's entry as a miss; the slot keeps its bytes until a
             // later call takes its bank back.
             if (layer.lent_of[std::size_t(e)] >= 0) { continue; }
-            // FXS: a host-resident expert swaps into a free cache slot, writing the SLRU victim
-            // out to a pinned host slot first. Without a free slot or eligible victim the expert
-            // falls through to a layer bank (served from its host slot, never from the files).
+            // FXS: fill a free cache slot above the reserve first; otherwise a lent bank slot holds
+            // a duplicate copy while the expert keeps its pinned host slot, so evicting it needs no
+            // D2H write. Only with no lent slot available does a cold SLRU victim swap out to a
+            // host slot; a miss still unserved falls through to a layer bank (served from its host
+            // slot, never from the files).
             if (!wide && options.fxs && s < 0 && layer.host_slot_of[std::size_t(e)] >= 0) {
+                const auto& pool = pool_of(li);
+                if (pool.free.size() > fxs_reserve_for(pool) && fxs_try_swap(li, e, delta)) {
+                    continue;
+                }
+                if (lent) {
+                    const auto l = next_lent(li, lent_taken);
+                    if (l >= 0) {
+                        lent_taken.push_back(l);
+                        admit_lent(l, li, e, delta);
+                        continue;
+                    }
+                }
                 if (fxs_try_swap(li, e, delta)) { continue; }
             }
             // A round's candidate whose copy is still in flight is served from the bank.
@@ -2439,8 +2453,9 @@ struct ExpertDelivery::Impl {
                     continue;
                 }
             }
-            if (lent) {
-                // Lent banks take every miss no cache slot took, so none needs a bank.
+            if (lent && !options.fxs) {
+                // Non-FXS lent banks take every miss no cache slot took, so none needs a bank.
+                // Under FXS the lent path above already ran; a remaining miss uses the bank.
                 const auto l = next_lent(li, lent_taken);
                 if (l < 0) {
                     throw std::logic_error("expert delivery: no lent slot for a narrow call's miss");

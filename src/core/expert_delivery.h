@@ -110,8 +110,10 @@ struct ExpertDeliveryOptions {
     // builds a raw pinned host slot pool at prime() for the experts its persistent cache leaves
     // out, keeps every expert in exactly one of the cache or a host slot, and on a narrow miss
     // writes a cold victim out (D2H) while copying the needed expert in (H2D). Wide calls fill
-    // their banks from host slots, so steady calls read no artifact file bytes. Bank lending is
-    // not used under FXS. Host placement only; mutually exclusive with lock_primed.
+    // their banks from host slots, so steady calls read no artifact file bytes. Bank lending also
+    // works under FXS: a lent slot duplicates an expert whose pinned host slot stays valid, so
+    // evicting a lent slot needs no D2H write. Host placement only; mutually exclusive with
+    // lock_primed.
     bool fxs = false;
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
@@ -267,6 +269,9 @@ struct ExpertDeliveryMemory {
 // so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
 // misses and takes back the bank it fills. A call that routes every expert without CPU
 // operands also takes back the second bank when a previous pass identified the next layer.
+// Under FXS a lent slot is a duplicate of an expert that stays in its pinned host slot, so a
+// narrow miss enters a lent slot with no D2H victim write; cache slots above the pool reserve
+// still fill first, and the victim swap remains the fallback when no lent slot is available.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,

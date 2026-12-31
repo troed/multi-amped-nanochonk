@@ -1578,6 +1578,154 @@ int fxs_exclusive(DeviceContext& device, const std::filesystem::path& path) {
     return ok ? 0 : 1;
 }
 
+// FXS bank lending: after two quiet narrow passes the two layer banks become duplicate device
+// slots of host-resident experts. Narrow misses enter lent slots with no D2H victim write and no
+// artifact file read; the cache's free slots above reserve still fill first after grow; wide calls
+// reclaim lent banks from host slots; and every pair's bytes stay valid under a captured graph.
+// The first passes route only primed experts so they hit and the lending check sees no misses;
+// the later passes route host-resident experts.
+int fxs_lending(DeviceContext& device, const std::filesystem::path& path) {
+    if (vmm::granularity(device.device) == 0) { return 0; }
+    Fixture fixture(true, path, 0); // equal blob sizes across layers -> one pool
+    ExpertDeliveryOptions options;
+    options.copy_kernel   = copy_kernel;
+    options.pair_capacity = kPairs;
+    options.top_k         = 4;
+    options.cache_bytes   = 8ULL << 20;
+    options.elastic       = true;
+    options.lend_banks    = true;
+    options.fxs           = true;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+
+    std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts));
+    for (int l = 0; l < kLayers; ++l) {
+        for (int e = 0; e < kExperts; ++e) { profile[std::size_t(l)][std::size_t(e)] = 100 - e; }
+    }
+    delivery.prime(&profile);
+    const auto primed = delivery.memory();
+
+    DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
+    failures.fill();
+    visited.fill();
+    const auto pass = [&]() {
+        for (int l = 0; l < kLayers; ++l) {
+            const auto* id = static_cast<const std::int32_t*>(ids.p);
+            const auto call = delivery.begin(l, id, kPairs, device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    std::vector<std::int32_t> routes(kPairs);
+    const auto route = [&](int first, int count) {
+        for (int p = 0; p < kPairs; ++p) { routes[p] = (first + p % count) % kExperts; }
+        ids.copy_from_host(routes.data(), ids.bytes);
+    };
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    route(0, 4);
+    CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
+    pass();
+    CUDA_CHECK(cudaStreamEndCapture(device.stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    int replays = 0, bad_steps = 0;
+    const auto replay = [&](int first, int count) {
+        route(first, count);
+        const auto before = delivery.stats();
+        CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+        delivery.drain();
+        ++replays;
+        return delivery.stats() - before;
+    };
+    const auto expect = [&](bool condition, const char* what) {
+        if (!condition) {
+            std::printf("fxs lending: %s\n", what);
+            ++bad_steps;
+        }
+    };
+    expect(primed.banks == 2 && primed.cache_slots > 0 && primed.lent_slots == 0,
+           "prime keeps two banks, cache slots and no lent slots");
+    const auto pass1 = replay(0, 4);
+    expect(pass1.hits == kLayers * 4 && pass1.misses == 0 &&
+               delivery.memory().lent_slots == 0,
+           "a narrow pass on primed experts hits before lending");
+    const auto pass2 = replay(0, 4);
+    expect(pass2.hits == kLayers * 4 && pass2.misses == 0 &&
+               delivery.memory().lent_slots == 0,
+           "two narrow passes lend nothing");
+    const auto lending = replay(0, 4);
+    expect(delivery.memory().lent_slots > 0 && lending.lent_admissions == 0 &&
+               lending.hits == kLayers * 4,
+           "the third narrow pass lends both banks without a miss");
+    const auto lent = replay(13, 3);
+    expect(lent.misses == kLayers * 3 && lent.lent_admissions == kLayers * 3 &&
+               lent.fxs_swaps == 0 && lent.fxs_d2h_bytes == 0 && lent.read_bytes == 0,
+           "narrow misses enter lent slots with no D2H or file read");
+    const auto lent_hits = replay(13, 3);
+    expect(lent_hits.hits == kLayers * 3 && lent_hits.misses == 0,
+           "lent slots hit without a cache slot");
+    const auto wide = replay(0, kExperts);
+    expect(wide.lent_evictions != 0 && delivery.memory().lent_slots == 0 &&
+               wide.read_bytes == 0 && wide.copied_bytes > 0 && wide.fxs_d2h_bytes == 0,
+           "a wide pass reclaims lent banks and reads host slots");
+    const auto after_wide = replay(0, 4);
+    expect(after_wide.hits == kLayers * 4 && after_wide.misses == 0 &&
+               delivery.memory().lent_slots == 0,
+           "one narrow pass after a wide call lends nothing");
+    const auto relend = replay(0, 4);
+    expect(delivery.memory().lent_slots > 0 && relend.lent_admissions == 0,
+           "two narrow passes lend the banks again");
+    const auto again = replay(13, 3);
+    expect(again.misses == kLayers * 3 && again.lent_admissions == kLayers * 3 &&
+               again.fxs_swaps == 0 && again.fxs_d2h_bytes == 0 &&
+               delivery.memory().lent_slots > 0,
+           "lent slots serve misses again after relending");
+
+    const auto granule = vmm::granularity(device.device);
+    const std::uint64_t freed = delivery.shrink_cache(granule);
+    const auto shrunk = delivery.memory();
+    const std::uint64_t grown = delivery.grow_cache();
+    const auto regrown = delivery.memory();
+    expect(freed != 0 && shrunk.cache_slots < primed.cache_slots &&
+               shrunk.lent_slots > 0 && grown != 0 &&
+               regrown.cache_slots == primed.cache_slots && regrown.lent_slots > 0,
+           "elastic shrink and grow keep both cache and lent slots");
+    const auto free_fill = replay(7, 1);
+    expect(free_fill.misses == kLayers && free_fill.admissions == kLayers &&
+               free_fill.lent_admissions == 0 && free_fill.fxs_swaps == 0 &&
+               free_fill.fxs_d2h_bytes == 0 && free_fill.read_bytes == 0,
+           "grown free cache slots fill before lent slots with no D2H");
+
+    delivery.invalidate();
+    delivery.prime(&profile);
+    expect(delivery.memory().lent_slots == 0, "invalidate and prime clear lent banks");
+    const auto reprime = replay(0, 4);
+    expect(reprime.fxs_d2h_bytes == 0 && reprime.read_bytes == 0,
+           "re-prime serves from cache or host slots without D2H or file reads");
+
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    unsigned long long bad = 0, count = 0;
+    failures.copy_to_host(&bad, 8);
+    visited.copy_to_host(&count, 8);
+    const bool ok = !bad_steps && !bad &&
+                    count == std::uint64_t(replays) * kLayers * kPairs;
+    std::printf("fxs lending bad=%llu lent_slots=%u lent_adm=%llu d2h_bytes=%llu "
+                "wide_lent_ev=%llu free_fill=%llu %s\n",
+                bad, regrown.lent_slots, (unsigned long long)lent.lent_admissions,
+                (unsigned long long)lent.fxs_d2h_bytes,
+                (unsigned long long)wide.lent_evictions,
+                (unsigned long long)free_fill.admissions, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1625,6 +1773,7 @@ int main(int argc, char** argv) {
             failures += slot_pools(device);
             failures += alignment(device);
             failures += fxs_exclusive(device, path);
+            failures += fxs_lending(device, path);
             for (bool disk : {false, true}) {
                 for (auto cache : {0ULL, 6ULL << 20, 64ULL << 20}) {
                     failures += run(device, disk, cache, path);

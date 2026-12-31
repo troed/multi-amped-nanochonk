@@ -1181,7 +1181,6 @@ struct Core {
             transport.cache_bytes   = options.expert_cache_bytes;
             transport.lock_primed   = options.expert_lock;
             transport.fxs           = options.expert_fxs;
-            if (transport.fxs) { transport.lend_banks = false; }
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);

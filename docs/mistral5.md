@@ -32,7 +32,10 @@ starts the API server. Choose the expert placement for your machine.
   evicted back to the files. `--expert-fxs` instead gives every expert exclusive residence in
   either a cache slot or a pinned host slot (not with `--expert-lock`): a narrow-call miss swaps
   a cold SLRU victim out (D2H) as the needed expert comes in (H2D), cached experts are not
-  duplicated in host RAM, and steady decode and wide prompts read no artifact file bytes.
+  duplicated in host RAM, and steady decode and wide prompts read no artifact file bytes. After
+  two quiet narrow passes the two layer banks are lent as duplicate device slots, like the
+  non-FXS policy: a narrow miss enters a lent slot while the expert keeps its host slot, so no
+  D2H write is needed, and a wide call takes the banks back for next-layer prefetch.
   `--expert-host-mib` and `--expert-locked-mib` do not apply; each expert-parallel rank builds
   its own host slot pool at startup.
 - `--expert-residency disk` reads selected experts from the file into bounded buffers, [through the
@@ -113,9 +116,9 @@ stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. After decode borrows the two layer
-banks for cache slots, a call that routes all 512 experts without CPU operands can reclaim
-both banks. It does this when a previous pass identified the next layer, so its transfer can
-start during the first layer.
+banks for cache slots (or, under FXS, as duplicate slots of host experts), a call that routes
+all 512 experts without CPU operands can reclaim both banks. It does this when a previous pass
+identified the next layer, so its transfer can start during the first layer.
 
 A transfer test on a 350 W RTX 3090 (PCIe 4 ×16, Linux, CUDA 13.4) used four synthetic
 layers with Nano's two 1,671,168-byte arrays per expert. Each layer routed all 512 experts
