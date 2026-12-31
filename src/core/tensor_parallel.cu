@@ -2319,8 +2319,11 @@ void TensorParallelExchange::publish_on(TensorParallelRoute route, std::size_t r
         }
         copy_rows(destinations.data(), sources.data(), sizes.data(), copies, stream, engine_bytes_);
     }
-    // Words and scatter flags wait on their own epoch words or flags, never on this event.
-    if (!one_kernel(route.form)) {
+    // Words and scatter flags wait on their own epoch words or flags, never on this event. A
+    // non-contributor publishes no bytes and may take a one-kernel form where the others take a
+    // form that waits on this event; its empty record satisfies that wait (and replaces any record
+    // a measurement graph captured, which a later stream cannot wait on).
+    if (!one_kernel(route.form) || bytes == 0) {
         check(cudaEventRecord(self.published[slot][piece.index], stream), "publish fence");
     }
 }
