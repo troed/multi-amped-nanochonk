@@ -39,7 +39,7 @@ using namespace ninfer::dense_test;
 mistral5::Options make_options(bool dense_parallel, bool cuda_graphs) {
     mistral5::Options options;
     options.max_context       = 4096;
-    options.sequences         = 2;
+    options.sequences         = 3;
     options.prefill_chunk     = 128;
     options.lookup_tokens     = 4;
     options.mtp_tokens        = 0;
@@ -423,6 +423,108 @@ int main() {
         dense_eager.verify(reverse, verify_reverse_tokens, widths);
         compare_rows("graph reversed pair verify", host_logits(dense, 4),
                      host_logits(dense_eager, 4), 4, domain, 0.0);
+
+        // Three-slot verification at widths (2,2,2), a mixed-width fallback, and a
+        // > index_top indexed context on the captured graph.
+        const std::array<std::uint32_t, 3> three{0, 1, 2};
+        const std::array<std::uint32_t, 3> widths3{2, 2, 2};
+        const std::array<std::uint32_t, 3> kept3{1, 2, 1};
+        {
+            const std::array<std::vector<std::int32_t>, 3> triple_prompts{
+                tokens(32, 90), tokens(17, 91), tokens(23, 92)};
+            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                dense.reset(slot);
+                dense_eager.reset(slot);
+                dense.forward(slot, triple_prompts[slot], 1);
+                dense_eager.forward(slot, triple_prompts[slot], 1);
+            }
+            const auto triple_tokens = tokens(6, 93);
+            dense.verify(three, triple_tokens, widths3);
+            dense_eager.verify(three, triple_tokens, widths3);
+            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                expect(dense.position(slot) == triple_prompts[slot].size() + 2 &&
+                           dense.position(slot) == dense_eager.position(slot),
+                       "graph triple verify advances slot " + std::to_string(slot));
+            }
+            compare_rows("graph triple verify 2,2,2", host_logits(dense, 6),
+                         host_logits(dense_eager, 6), 6, domain, 0.0);
+            dense.commit(three, kept3);
+            dense_eager.commit(three, kept3);
+            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                expect(dense.position(slot) == triple_prompts[slot].size() + kept3[slot] &&
+                           dense.position(slot) == dense_eager.position(slot),
+                       "graph triple commit keeps slot " + std::to_string(slot));
+            }
+            const auto triple_follow = tokens(3, 94);
+            dense.decode(three, triple_follow);
+            dense_eager.decode(three, triple_follow);
+            compare_rows("graph triple decode after commit", host_logits(dense, 3),
+                         host_logits(dense_eager, 3), 3, domain, 0.0);
+        }
+        {
+            const std::array<std::vector<std::int32_t>, 3> mixed_prompts{
+                tokens(24, 95), tokens(19, 96), tokens(21, 97)};
+            const std::array<std::uint32_t, 3> mixed_widths{2, 2, 1};
+            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                dense.reset(slot);
+                dense_eager.reset(slot);
+                dense.forward(slot, mixed_prompts[slot], 1);
+                dense_eager.forward(slot, mixed_prompts[slot], 1);
+            }
+            const auto mixed_tokens = tokens(5, 98);
+            dense.verify(three, mixed_tokens, mixed_widths);
+            dense_eager.verify(three, mixed_tokens, mixed_widths);
+            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                expect(dense.position(slot) == mixed_prompts[slot].size() + mixed_widths[slot] &&
+                           dense.position(slot) == dense_eager.position(slot),
+                       "graph mixed triple verify advances slot " + std::to_string(slot));
+            }
+            compare_rows("graph mixed triple verify fallback", host_logits(dense, 5),
+                         host_logits(dense_eager, 5), 5, domain, 0.0);
+            dense.commit(three, kept3);
+            dense_eager.commit(three, kept3);
+            const auto mixed_follow = tokens(3, 99);
+            dense.decode(three, mixed_follow);
+            dense_eager.decode(three, mixed_follow);
+            compare_rows("graph mixed triple decode after commit", host_logits(dense, 3),
+                         host_logits(dense_eager, 3), 3, domain, 0.0);
+        }
+        {
+            std::array<std::vector<std::int32_t>, 3> long_prompts{
+                tokens(2049, 120), tokens(2049, 121), tokens(2049, 122)};
+            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                dense.reset(slot);
+                dense_eager.reset(slot);
+                const auto& prompt = long_prompts[slot];
+                for (std::size_t at = 0; at < prompt.size(); at += 128) {
+                    const auto part = std::span<const std::int32_t>(prompt).subspan(
+                        at, std::min<std::size_t>(128, prompt.size() - at));
+                    const bool last = at + part.size() == prompt.size();
+                    dense.forward(slot, part, last ? 1 : 0);
+                    dense_eager.forward(slot, part, last ? 1 : 0);
+                }
+                expect(dense.position(slot) == 2049 &&
+                           dense_eager.position(slot) == 2049,
+                       "long-context prompt reaches 2049 on slot " + std::to_string(slot));
+            }
+            const auto long_tokens = tokens(6, 125);
+            dense.verify(three, long_tokens, widths3);
+            dense_eager.verify(three, long_tokens, widths3);
+            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                expect(dense.position(slot) == 2051 &&
+                           dense_eager.position(slot) == 2051,
+                       "long-context triple verify advances slot " + std::to_string(slot));
+            }
+            compare_rows("long-context indexed triple verify 2,2,2", host_logits(dense, 6),
+                         host_logits(dense_eager, 6), 6, domain, 0.0);
+            dense.commit(three, kept3);
+            dense_eager.commit(three, kept3);
+            const auto long_follow = tokens(3, 126);
+            dense.decode(three, long_follow);
+            dense_eager.decode(three, long_follow);
+            compare_rows("long-context indexed triple decode", host_logits(dense, 3),
+                         host_logits(dense_eager, 3), 3, domain, 0.0);
+        }
     }
 
     if (failures) {

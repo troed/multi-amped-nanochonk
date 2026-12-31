@@ -268,6 +268,7 @@ struct Core {
         std::vector<DecodeGraphExecutable> plain, steered, draft;
         std::array<DecodeGraphExecutable, 3> pair_decode, pair_verify;
         DecodeGraphExecutable triple_decode; // slots 0, 1 and 2, one token each
+        DecodeGraphExecutable triple_verify; // slots 0, 1 and 2, anchor plus one draft each
     };
     std::array<SlotGraphs, 3> graphs;
     // The LoRA adapters (Options::lora, kernels::Directions): their directions, factors and
@@ -4285,10 +4286,14 @@ struct Core {
                 } else if (widths[0] == 2 && widths[1] == 2) {
                     graph = &g.pair_verify[slots[1]];
                 }
-            } else if (count == 3 && !row && !verifies && slots[0] == 0 && slots[1] == 1 &&
+            } else if (count == 3 && !row && slots[0] == 0 && slots[1] == 1 &&
                        slots[2] == 2 && !parts[0].sequence->steered &&
                        !parts[1].sequence->steered && !parts[2].sequence->steered) {
-                graph = &graphs[0].triple_decode;
+                if (!verifies) {
+                    graph = &graphs[0].triple_decode;
+                } else if (widths[0] == 2 && widths[1] == 2 && widths[2] == 2) {
+                    graph = &graphs[0].triple_verify;
+                }
             }
             if (graph && graph->ready()) {
                 if (model.file_embedding) { stage_embed_for_graph(ids); }
@@ -4631,6 +4636,16 @@ void Executor::warm_up() {
                 }};
                 p.graphs[0].triple_decode = record([&] {
                     p.run(parts, 3, limit, 3, 0, Tokens{});
+                });
+            }
+            if (slots >= 3 && options().trail_rows >= 3 && drafts >= 1) {
+                const std::array<typename Run::Part, 3> parts{{
+                    {&p.sequences[0], 0, 2, p.trail_at(0)},
+                    {&p.sequences[1], 2, 2, p.trail_at(1)},
+                    {&p.sequences[2], 4, 2, p.trail_at(2)},
+                }};
+                p.graphs[0].triple_verify = record([&] {
+                    p.run(parts, 6, limit, 6, 0, Tokens{});
                 });
             }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));

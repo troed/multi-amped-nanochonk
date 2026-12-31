@@ -661,6 +661,79 @@ int main() {
                                                "LoRA scale 1 split draft");
                         }
 
+                        // Three-slot verification (2,2,2) with MTP trails and a steered
+                        // fallback when LoRA scales are nonzero.
+                        {
+                            const std::array<std::uint32_t, 3> slots3{0, 1, 2};
+                            const std::array<std::uint32_t, 3> widths3{2, 2, 2};
+                            const std::array<std::uint32_t, 3> kept3{1, 2, 1};
+                            const auto verify_tokens = tokens(6, 320);
+                            std::array<std::vector<std::int32_t>, 3> triple_prompts;
+                            for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                                triple_prompts[slot] = tokens(24 + 7 * slot, 310 + slot);
+                            }
+                            const auto run_triple = [&](const std::string& label, bool steered) {
+                                for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                                    eager.reset(slot);
+                                    graph.reset(slot);
+                                    if (lora) {
+                                        const auto& scales = steered ? lora_on : lora_off;
+                                        const auto& key = steered ? lora_key_on : lora_key_off;
+                                        eager.set_lora(slot, scales, key);
+                                        graph.set_lora(slot, scales, key);
+                                    }
+                                    eager.forward(slot, triple_prompts[slot], 1);
+                                    graph.forward(slot, triple_prompts[slot], 1);
+                                }
+                                eager.verify(slots3, verify_tokens, widths3);
+                                graph.verify(slots3, verify_tokens, widths3);
+                                for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                                    expect(eager.position(slot) ==
+                                               triple_prompts[slot].size() + 2 &&
+                                               graph.position(slot) == eager.position(slot),
+                                           label + " advances slot " +
+                                               std::to_string(slot));
+                                }
+                                const auto verify_eager = host_logits(eager, 6);
+                                const auto verify_graph = host_logits(graph, 6);
+                                compare_rows(label, verify_eager, verify_graph, 6, domain, 0.0);
+                                std::array<int, 3> anchors{};
+                                for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                                    anchors[slot] =
+                                        argmax(row_of(verify_eager, 6, slot * 2), domain);
+                                }
+                                eager.commit(slots3, kept3);
+                                graph.commit(slots3, kept3);
+                                for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                                    expect(eager.position(slot) ==
+                                               triple_prompts[slot].size() + kept3[slot] &&
+                                               graph.position(slot) == eager.position(slot),
+                                           label + " commit keeps slot " +
+                                               std::to_string(slot));
+                                }
+                                const auto follow = tokens(3, 321);
+                                eager.decode(slots3, follow);
+                                graph.decode(slots3, follow);
+                                compare_rows(label + " decode", host_logits(eager, 3),
+                                             host_logits(graph, 3), 3, domain, 0.0);
+                                for (std::uint32_t slot = 0; slot < 3; ++slot) {
+                                    expect(eager.position(slot) ==
+                                               triple_prompts[slot].size() + kept3[slot] + 1 &&
+                                               graph.position(slot) == eager.position(slot),
+                                           label + " decode advances slot " +
+                                               std::to_string(slot));
+                                }
+                                const DraftResult draft_e = run_draft(eager, slots3, anchors, 2);
+                                const DraftResult draft_g = run_draft(graph, slots3, anchors, 2);
+                                expect_equal_draft(draft_e, draft_g, label + " MTP drafts");
+                                expect_valid_draft(draft_e, domain, label + " MTP drafts");
+                            };
+                            run_triple("triple verify 2,2,2 eager vs graph", false);
+                            if (lora) {
+                                run_triple("steered triple verify 2,2,2 eager vs graph", true);
+                            }
+                        }
+
                         // Optional vision: encode an image prompt, then draft from its anchor on
                         // the split eager and graph executors.
                         if (image_path != nullptr && model->vision) {

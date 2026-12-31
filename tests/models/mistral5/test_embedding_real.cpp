@@ -20,7 +20,8 @@
 //
 // Task 9 adds drafting parity on the same artifact when it has an mtp component:
 //   - explicit MTP with draft_tokens 1, 2 and 3, single and concurrency-2 requests, host vs file
-//     embeddings and graphs on/off; exact tokens and logprobs;
+//     embeddings and graphs on/off; three-request MTP at drafts 2 for host/file graphs on/off;
+//     exact tokens and logprobs;
 //   - context-lookup verify (backend None, lookup_ngram 4) at concurrency 1 and 2 with graphs on,
 //     host vs file embeddings; exact tokens and logprobs;
 //   - automatic drafting at concurrency 1 with host experts (MTP chosen) for host vs file and
@@ -398,12 +399,14 @@ struct MtpReplies {
 
 MtpReplies run_mtp(const char* artifact, const std::vector<int>& ids,
                    const std::vector<double>& split, ExpertResidency experts,
-                   EmbeddingResidency embedding, CudaGraphMode graphs, std::uint32_t drafts) {
+                   EmbeddingResidency embedding, CudaGraphMode graphs, std::uint32_t drafts,
+                   std::uint32_t concurrency = 2) {
     const std::string name = "mtp drafts " + std::to_string(drafts) + " " +
                              std::string(embedding_name(embedding)) + " graphs " +
-                             std::string(graph_name(graphs));
+                             std::string(graph_name(graphs)) + " concurrency " +
+                             std::to_string(concurrency);
     EngineOptions options            = make_options(artifact, ids, split, experts, embedding,
-                                                    graphs, 2);
+                                                    graphs, concurrency);
     options.speculative.backend      = SpeculativeBackend::Mtp;
     options.speculative.draft_tokens = drafts;
     options.speculative.automatic    = false;
@@ -419,8 +422,11 @@ MtpReplies run_mtp(const char* artifact, const std::vector<int>& ids,
     out.single_ms    = std::chrono::duration<double, std::milli>(clock() - start).count();
     expect_reply(out.single, 16, name, "MTP single");
     start = clock();
-    out.group =
-        run_group(engine, {raw_prompt(20, 33), raw_prompt(20, 41)}, request, name, "MTP group");
+    std::vector<std::vector<TokenId>> prompts;
+    for (std::uint32_t i = 0; i < concurrency; ++i) {
+        prompts.push_back(raw_prompt(20 + i, 33 + 8 * i));
+    }
+    out.group = run_group(engine, prompts, request, name, "MTP group");
     out.group_ms = std::chrono::duration<double, std::milli>(clock() - start).count();
     expect(!engine.has_failed(), name + ": the Engine has not failed");
     expect(out.single.speculative.enabled && out.single.speculative.rounds > 0 &&
@@ -443,6 +449,7 @@ MtpReplies run_mtp(const char* artifact, const std::vector<int>& ids,
                                 {"placement", embedding_name(embedding)},
                                 {"graphs", graph_name(graphs)},
                                 {"drafts", drafts},
+                                {"concurrency", concurrency},
                                 {"single_tokens", tokens_text(out.single.generated_token_ids)},
                                 {"single_rounds", out.single.speculative.rounds},
                                 {"single_drafted", out.single.speculative.drafted_tokens},
@@ -886,6 +893,32 @@ int main() {
                                                  std::to_string(drafts);
                 const std::string file_off_name = "mtp file graphs off drafts " +
                                                   std::to_string(drafts);
+                compare_mtp(host, host_name, host_off, host_off_name);
+                compare_mtp(host, host_name, file_on, file_on_name);
+                compare_mtp(file_on, file_on_name, file_off, file_off_name);
+            }
+
+            // Three concurrent MTP requests at two drafts verify widths (2, 2, 2): host and
+            // file embeddings, graphs on against graphs off and against each other.
+            {
+                constexpr std::uint32_t drafts      = 2;
+                constexpr std::uint32_t concurrency = 3;
+                const auto host = run_mtp(artifact, ids, split, experts,
+                                          EmbeddingResidency::Host, CudaGraphMode::On, drafts,
+                                          concurrency);
+                const auto host_off = run_mtp(artifact, ids, split, experts,
+                                              EmbeddingResidency::Host, CudaGraphMode::Off, drafts,
+                                              concurrency);
+                const auto file_on = run_mtp(artifact, ids, split, experts,
+                                             EmbeddingResidency::File, CudaGraphMode::On, drafts,
+                                             concurrency);
+                const auto file_off = run_mtp(artifact, ids, split, experts,
+                                              EmbeddingResidency::File, CudaGraphMode::Off, drafts,
+                                              concurrency);
+                const std::string host_name     = "mtp host graphs on drafts 2 concurrency 3";
+                const std::string host_off_name = "mtp host graphs off drafts 2 concurrency 3";
+                const std::string file_on_name  = "mtp file graphs on drafts 2 concurrency 3";
+                const std::string file_off_name = "mtp file graphs off drafts 2 concurrency 3";
                 compare_mtp(host, host_name, host_off, host_off_name);
                 compare_mtp(host, host_name, file_on, file_on_name);
                 compare_mtp(file_on, file_on_name, file_off, file_off_name);

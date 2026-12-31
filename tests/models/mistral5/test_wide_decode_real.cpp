@@ -100,6 +100,8 @@ int main() {
     // A one-token first row leaves the first rollback row to the second slot.
     check_round(std::array{1U, 0U}, true);
     check_round(std::array{1U});
+    check_round(std::array{0U, 1U, 2U});
+    check_round(std::array{0U, 1U, 2U}, true);
     const int failures = test::wide_decode_check(executor, kSequences, domain);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Mistral 5 wide decode\n";
     return failures == 0 ? 0 : 1;
