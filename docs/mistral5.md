@@ -207,6 +207,15 @@ Explicit `low` effort leaves the model free to open a block. The engine adds the
 artifacts whose embedded template predates this rule. The sampler uses temperature 1, top-p 1 and
 min-p 0.005 with NInfer's 64-candidate limit. Video is unavailable. Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) with an unedited Mistral 5 Nano base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
+The maintained template (`tools/chat_templates/mistral5.jinja`, embedded by `mistral5_mxfp4`)
+injects the [Vibe-derived operating contract](https://huggingface.co/jackjusko/NemoChonk-Nano-95B-Vibe-Chat-Template)
+into `[SYSTEM_PROMPT]`: after a leading system message when present, or as its own block
+otherwise. The template keeps mistral-common's tool, model-settings, reasoning-effort, media and
+response-format encoding; a later system message stays its own `[SYSTEM_PROMPT]` block without the
+contract. An artifact whose embedded template predates this addition keeps its own prompt;
+re-embed it with `--resource chat_template.jinja=tools/chat_templates/mistral5.jinja` during a
+repack, or pass `--chat-template tools/chat_templates/mistral5.jinja` to the server or CLI.
+
 `--lora` loads llama.cpp LoRA adapters that remove up to four
 directions from each decoder layer's mixer output and dense or shared-expert FFN output, which a
 request scales with `lora` ([LoRA adapters on Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5)).

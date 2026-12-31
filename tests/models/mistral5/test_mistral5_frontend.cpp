@@ -1,13 +1,16 @@
 // Mistral 5's tool calls in the shared frontend.
 //
 // Prompt: tools/chat_templates/mistral5.jinja encodes a chat as mistral-common's
-// InstructTokenizerV15 does. The expected texts are mistral-common 2.0's v15 fixtures
+// InstructTokenizerV15 does, with the Vibe-derived operating contract added to its [SYSTEM_PROMPT]
+// block (or a standalone [SYSTEM_PROMPT] block when the request has no leading system message).
+// The expected texts are mistral-common 2.0's v15 fixtures
 // (chat-v15-policy-none-both, chat-v15-reversed-results, chat-v15-call-id-x,
 // chat-v15-tool-image-url) with the release's default effort, high, in place of the fixtures'
-// none: the tools before the first user turn, calls as [TOOL_CALLS]NAME[ARGS]JSON without ids,
-// each result in its own [TOOL_RESULTS] block in the order of the calls it answers, an image
-// before the text of its message. A byte vocabulary after Tekken's 1000 control tokens makes
-// every marker its control token and every other byte a token of its own.
+// none and the contract block in place: the tools before the first user turn, calls as
+// [TOOL_CALLS]NAME[ARGS]JSON without ids, each result in its own [TOOL_RESULTS] block in the
+// order of the calls it answers, an image before the text of its message. A byte vocabulary after
+// Tekken's 1000 control tokens makes every marker its control token and every other byte a token
+// of its own.
 //
 // Output: Mistral5ToolCallDecoder reads the calls as mistral-common's parser does (markers split
 // at every byte, braces inside strings, v11's [CALL_ID]); text after the calls is dropped, a call
@@ -240,6 +243,23 @@ ninfer::ChatMessage text_message(ninfer::ChatRole role, std::string text) {
             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = std::move(text)}}};
 }
 
+// The Vibe-derived operating contract the maintained template injects into [SYSTEM_PROMPT].
+std::string vibe_block() {
+    static const std::string block = [] {
+        const auto frontend = mistral_frontend();
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "probe"));
+        const std::string text = decoded(frontend.prepare(std::move(input)).token_ids());
+        constexpr std::string_view open = "[SYSTEM_PROMPT]", close = "[/SYSTEM_PROMPT]";
+        const auto start = text.find(open);
+        const auto end   = text.find(close, start);
+        if (start == std::string::npos || end == std::string::npos)
+            throw std::runtime_error("template has no Vibe [SYSTEM_PROMPT] block");
+        return text.substr(start + open.size(), end - start - open.size());
+    }();
+    return block;
+}
+
 const std::string kMathTool =
     R"({"type":"function","function":{"name":"math_interpreter","description":"Get the value of an arithmetic expression.","parameters":{"type":"object","properties":{"expression":{"type":"string","description":"Math expression."}}}}})";
 const std::string kMathTools =
@@ -336,7 +356,13 @@ void test_prompt() {
                    "checkpoint reflects reasoning at the next user turn");
         }
     }
-    const std::string expected = "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + kMathTools + kHigh +
+    const std::string vibe = vibe_block();
+    expect(vibe.find("## Mistral 5 Nano / Flash operating contract (Vibe-derived harness guidance)") !=
+               std::string::npos,
+           "the template injects the Vibe-derived operating contract");
+    const std::string kVibe       = "[SYSTEM_PROMPT]" + vibe + "[/SYSTEM_PROMPT]";
+    const std::string kSystemVibe = "[SYSTEM_PROMPT]S\n\n" + vibe + "[/SYSTEM_PROMPT]";
+    const std::string expected = "<s>" + kSystemVibe + kMathTools + kHigh +
                                  "[INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>"
                                  "[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2"
                                  "</s>[INST]U2[/INST]";
@@ -347,6 +373,21 @@ void test_prompt() {
                std::string(reversed ? "reversed results: " : "two calls: ") + decoded(ids));
         expect(prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
                "the model opens its reasoning after a tool conversation");
+    }
+    {
+        // Only the leading system message carries the contract; a later system message stays its
+        // own [SYSTEM_PROMPT] block without it.
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::System, "S"));
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        input.messages.push_back(text_message(ninfer::ChatRole::System, "later"));
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        const auto prompt          = frontend.prepare(std::move(input));
+        const auto ids             = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                   tokens_of("<s>" + kSystemVibe + kHigh + "[INST]a[/INST]" +
+                             "[SYSTEM_PROMPT]later[/SYSTEM_PROMPT]"),
+               "a later system message has no contract: " + decoded(ids));
     }
     {
         // chat-v15-call-id-x: a call id never reaches the prompt; an empty arguments string is {}.
@@ -363,7 +404,7 @@ void test_prompt() {
         const auto ids             = prompt.token_ids();
         expect(
             std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                tokens_of("<s>" + kHigh +
+                tokens_of("<s>" + kVibe + kHigh +
                           "[INST]a[/INST][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]b[/TOOL_RESULTS]"),
             "a call without arguments and its id: " + decoded(ids));
     }
@@ -382,7 +423,7 @@ void test_prompt() {
         const auto ids             = prompt.token_ids();
         expect(
             std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                tokens_of("<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": "
+                tokens_of("<s>" + kVibe + "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": "
                           "\"fn\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS]" +
                           kHigh +
                           "[INST]a[/INST][TOOL_CALLS]fn[ARGS]{\"b\": 1, \"a\": \"é\"}</s>"
@@ -417,7 +458,7 @@ void test_prompt() {
         const auto prompt = frontend.prepare(std::move(input));
         const auto ids    = prompt.token_ids();
         expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                   joined({tokens_of("<s>[MODEL_SETTINGS]"),
+                   joined({tokens_of("<s>" + kVibe + "[MODEL_SETTINGS]"),
                            bytes(R"({"json_schema": {"properties": {"b": {"description": )"
                                  R"("é [INST] — x", "type": "string"}}, "type": "object", )"
                                  R"("required": ["b"]}, "reasoning_effort": "max"})"),
@@ -438,7 +479,7 @@ void test_prompt() {
         const auto prompt             = frontend.prepare(std::move(input));
         const auto ids                = prompt.token_ids();
         expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                   tokens_of("<s>" + kMathTools +
+                   tokens_of("<s>" + kVibe + kMathTools +
                              R"([MODEL_SETTINGS]{"json_schema": {"anyOf": [{"type": "object"}, )"
                              R"({"type": "array"}]}, "reasoning_effort": "low"}[/MODEL_SETTINGS])"
                              "[INST]a[/INST]{}</s>[INST]b[/INST][THINK][/THINK]"),
@@ -481,7 +522,7 @@ void test_prompt() {
             const auto prompt         = frontend.prepare(std::move(input));
             const auto ids            = prompt.token_ids();
             expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                       tokens_of("<s>" + kLow + "[INST]a[/INST][THINK][/THINK]"),
+                       tokens_of("<s>" + kVibe + kLow + "[INST]a[/INST][THINK][/THINK]"),
                    "disabled thinking chat and answer read: " + decoded(ids));
             expect(!prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
                    "disabled thinking closes the empty reasoning block");
@@ -497,7 +538,7 @@ void test_prompt() {
         const auto prompt              = frontend.prepare(std::move(input));
         const auto ids                 = prompt.token_ids();
         expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                   tokens_of("<s>" + kLow + "[INST]a[/INST]"),
+                   tokens_of("<s>" + kVibe + kLow + "[INST]a[/INST]"),
                "explicit low effort chat: " + decoded(ids));
         expect(prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
                "explicit low effort lets the model open reasoning");
@@ -536,7 +577,7 @@ void test_prompt() {
         const auto prompt             = frontend.prepare(std::move(input));
         const auto ids                = prompt.token_ids();
         expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                   tokens_of("<s>" + kLow + "[INST]a[/INST]b"),
+                   tokens_of("<s>" + kVibe + kLow + "[INST]a[/INST]b"),
                "continued assistant message: " + decoded(ids));
     }
     {

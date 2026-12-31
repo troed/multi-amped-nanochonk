@@ -46,6 +46,12 @@ build, freeing rank-0 proposal-head memory widens the automatic prompt chunk fro
   exact selection.
 - **Disabled-thinking template.** The Mistral 5 chat template closes an empty thinking block when
   thinking is disabled.
+- **Vibe chat template.** The Mistral 5 chat template injects the
+  [Vibe-derived operating contract](https://huggingface.co/jackjusko/NemoChonk-Nano-95B-Vibe-Chat-Template)
+  into `[SYSTEM_PROMPT]`, after a leading system message or as its own block otherwise, while
+  keeping canonical tool, reasoning, media and response-format encoding. The crunch production
+  preset serves `Mistral-5-Nano` with `chat-template = /path/to/ninfer-models/mistral5.jinja`
+  (a copy of `tools/chat_templates/mistral5.jinja`), so existing artifacts use it without repacking.
 - **Optional file-backed token embedding.** `--embedding-residency file` stages Mistral 5 Nano's
   1.5 GiB token table from the artifact in bounded buffers instead of host RAM, saving about 1.5 GiB
   of host RSS with identical output. `auto` selects it beside host or disk experts when mapping is
@@ -74,6 +80,7 @@ This is the production preset used on our three-card host:
 
 [Mistral-5-Nano]
 model = /path/to/ninfer-models/nemochonk/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP-overlay.ninfer
+chat-template = /path/to/ninfer-models/mistral5.jinja
 devices = 0,1,2
 tensor-parallel = true
 expert-residency = host
