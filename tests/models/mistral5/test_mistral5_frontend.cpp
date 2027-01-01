@@ -708,6 +708,76 @@ void test_decoder() {
         expect(terminal.tool_calls.empty() && streamed == R"({"city)",
                "a failed forced call returns only the model's bytes: " + streamed);
     }
+    {
+        // Raw control bytes inside JSON string arguments are escaped so the call parses;
+        // already-escaped strings stay untouched and an unclosed raw call stays content.
+        std::string streamed;
+        const std::string multiline =
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\n\t\r\x1b\xc3\xa9\"}";
+        auto terminal = run(multiline, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "get_weather" &&
+                   arguments_are(terminal.tool_calls[0],
+                                 {{"city", "Oslo\n\t\r\x1b\xc3\xa9"}}) &&
+                   terminal.diagnostics.structured_call_count == 1 &&
+                   terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 1 &&
+                   terminal.diagnostics.fallback_reason ==
+                       ninfer::ToolCallParseFallbackReason::MalformedStructure,
+               "raw control bytes in call arguments are escaped: " + streamed);
+
+        std::string raw_controls = "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"a";
+        raw_controls.push_back('\0');
+        raw_controls.push_back('\x01');
+        raw_controls.push_back('\b');
+        raw_controls.push_back('\f');
+        raw_controls.push_back('\x1f');
+        raw_controls += "\"}";
+        std::string expected_controls = "a";
+        expected_controls.push_back('\0');
+        expected_controls.push_back('\x01');
+        expected_controls.push_back('\b');
+        expected_controls.push_back('\f');
+        expected_controls.push_back('\x1f');
+        streamed.clear();
+        terminal = run(raw_controls, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   arguments_are(terminal.tool_calls[0], {{"city", expected_controls}}) &&
+                   terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 1,
+               "other raw control bytes in call arguments are escaped: " + streamed);
+
+        const std::string escaped =
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"caf\xc3\xa9 \xE2\x80\x94 "
+            "\\\"quoted\\\"\\n\"}";
+        streamed.clear();
+        terminal = run(escaped, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   arguments_are(terminal.tool_calls[0],
+                                 {{"city", "caf\xc3\xa9 \xE2\x80\x94 \"quoted\"\n"}}) &&
+                   !terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 0 &&
+                   terminal.diagnostics.structured_call_count == 1,
+               "valid escapes and UTF-8 stay un-repaired: " + streamed);
+
+        const std::string pretty =
+            "[TOOL_CALLS]get_weather[ARGS]{\n\t\"city\": \"Oslo\"\r\n}";
+        streamed.clear();
+        terminal = run(pretty, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   arguments_are(terminal.tool_calls[0], {{"city", "Oslo"}}) &&
+                   !terminal.diagnostics.recovered,
+               "whitespace outside strings is not repaired: " + streamed);
+
+        const std::string truncated =
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"line1\nline2";
+        streamed.clear();
+        terminal = run(truncated, streamed);
+        expect(terminal.tool_calls.empty() && streamed == truncated &&
+                   terminal.diagnostics.fallback_reason ==
+                       ninfer::ToolCallParseFallbackReason::MalformedStructure,
+               "an unclosed raw string returns the call unchanged: " + streamed);
+    }
 }
 
 struct Turn {
