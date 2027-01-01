@@ -36,10 +36,6 @@
 //                               the sealed formats need (sk4v4, sk4v2, sk2v2)
 //   NINFER_KV_POOL_SPEC         mtp | dflash2 | dspark: the artifact's drafter, none by default
 //   NINFER_KV_POOL_DRAFTS       its drafts a round, 4 by default
-//   NINFER_KV_POOL_BATCH_DRAFTS  the most of them in a round of several requests
-//                               (--batch-draft-tokens). Muse Glimmer needs 0: it divides such a round
-//                               by measured times, so the replies of a group differ between two runs
-//                               with separate caches too. The requests alone draft as before.
 //   NINFER_KV_POOL_EXPERTS      host | disk: where the routed experts stay
 //   NINFER_KV_POOL_TENSOR_SPLIT  --tensor-split weights for visible devices starting at zero
 //   NINFER_KV_POOL_NGRAM_TABLE  a table artifact, or off: without the table
@@ -110,9 +106,6 @@ ninfer::EngineOptions engine_options(const char* artifact, std::uint32_t concurr
     if (const auto drafter = variable("NINFER_KV_POOL_SPEC"); !drafter.empty()) {
         options.speculative.backend      = drafter_named(drafter);
         options.speculative.draft_tokens = number("NINFER_KV_POOL_DRAFTS", 4);
-        if (!variable("NINFER_KV_POOL_BATCH_DRAFTS").empty()) {
-            options.speculative.batch_draft_tokens = {number("NINFER_KV_POOL_BATCH_DRAFTS", 0)};
-        }
     }
     // Without NINFER_KV_POOL_KV the family's own default, as without --kv-dtype.
     options.kv_cache_automatic = true;
