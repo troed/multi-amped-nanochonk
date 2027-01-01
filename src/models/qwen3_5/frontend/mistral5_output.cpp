@@ -106,6 +106,7 @@ Mistral5ToolCallDecoder::Mistral5ToolCallDecoder(
 
 void Mistral5ToolCallDecoder::fail_call(std::string& published) {
     diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+    repaired_ = false;
     // Only what the model produced: a forced call's opener and name came from the prompt.
     if (!forced_) { published.append(kMistral5CallOpen); }
     published.append(region_);
@@ -203,16 +204,45 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
                     }
                     continue;
                 }
-                arguments_.push_back(byte);
                 if (in_string_) {
                     if (escaped_) {
                         escaped_ = false;
+                        arguments_.push_back(byte);
                     } else if (byte == '\\') {
                         escaped_ = true;
+                        arguments_.push_back(byte);
                     } else if (byte == '"') {
                         in_string_ = false;
+                        arguments_.push_back(byte);
+                    } else if (const auto u = static_cast<unsigned char>(byte); u < 0x20U) {
+                        // A raw control byte inside a JSON string is not valid JSON. Escape it so
+                        // the call parses (as upstream does), marking the call repaired.
+                        switch (u) {
+                        case '\n':
+                            arguments_.append("\\n");
+                            break;
+                        case '\r':
+                            arguments_.append("\\r");
+                            break;
+                        case '\t':
+                            arguments_.append("\\t");
+                            break;
+                        default: {
+                            constexpr char kHex[] = "0123456789abcdef";
+                            const char escape[6]  = {'\\', 'u', '0', '0', kHex[u >> 4U],
+                                                     kHex[u & 0x0FU]};
+                            arguments_.append(escape, sizeof(escape));
+                            break;
+                        }
+                        }
+                        repaired_ = true;
+                    } else {
+                        arguments_.push_back(byte);
                     }
-                } else if (byte == '"') {
+                    continue;
+                }
+                arguments_.push_back(byte);
+                if (byte == '"') {
                     in_string_ = true;
                 } else if (byte == '{' || byte == '[') {
                     ++depth_;
@@ -226,17 +256,24 @@ std::string Mistral5ToolCallDecoder::feed(std::string_view text) {
             const Json arguments =
                 not_object ? Json(nullptr) : Json::parse(arguments_, nullptr, false);
             const std::string name(trim(name_));
+            const bool repaired = repaired_;
             name_.clear();
             arguments_.clear();
             depth_     = 0;
             in_string_ = false;
             escaped_   = false;
+            repaired_  = false;
             if (!arguments.is_object() || name.empty()) {
                 fail_call(published);
                 break;
             }
             calls_.push_back(GeneratedToolCall{.name = name, .arguments_json = arguments.dump()});
             ++diagnostics_.structured_call_count;
+            if (repaired) {
+                diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+                diagnostics_.recovered       = true;
+                ++diagnostics_.recovered_call_count;
+            }
             region_.clear();
             forced_ = false;
             mode_   = Mode::BetweenCalls;
@@ -278,6 +315,7 @@ Mistral5ToolCallDecoder::Terminal Mistral5ToolCallDecoder::finish() {
     depth_          = 0;
     in_string_      = false;
     escaped_        = false;
+    repaired_       = false;
     forced_         = false;
     mode_           = Mode::Text;
     out.tool_calls  = std::move(calls_);

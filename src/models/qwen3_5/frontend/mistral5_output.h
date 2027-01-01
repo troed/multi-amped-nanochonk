@@ -81,6 +81,7 @@ private:
     std::uint32_t depth_ = 0;
     bool in_string_      = false;
     bool escaped_        = false;
+    bool repaired_       = false;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };

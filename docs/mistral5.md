@@ -239,7 +239,10 @@ Tool calls follow mistral-common's v15 encoding. The tools come before the first
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
-are not one JSON object, or that the output limit cuts off, stays in the content. With
+are not one JSON object, or that the output limit cuts off, stays in the content. Where the model
+emits raw control bytes inside a JSON string in the arguments, the server escapes them (newline,
+carriage return and tab to their JSON escapes, other bytes below `0x20` to `\u00XX`) and reads the
+call as repaired; valid escapes and UTF-8 stay as written. With
 `--structured-output`, strict tools, a forced function and a response format beside tools constrain
 the calls with a grammar; a response format leaves no room for a reasoning block. Without it, Chat
 Completions runs strict tools non-strict and refuses a response format
